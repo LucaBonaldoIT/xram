@@ -328,12 +328,14 @@ static VOID maint_main(PVOID ctx)
         int64_t gain;
         int full;
         KeWaitForSingleObject(&a->maint, Executive, KernelMode, FALSE, &t);
-        if (KeReadStateEvent(a->full)) {
+        if (KeReadStateEvent(a->full) && a->stash) {
             stash_release(a, STASH_STEP);
             full = 0;                   /* leave that memory to Windows */
         } else {
+            /* Also once the stash is spent: a program cannot finish closing
+             * while writes of its pages are still waiting for memory. */
             full = xr_refill(a->store);
-            if (full && !KeReadStateEvent(a->low)) stash_fill(a, STASH_STEP);
+            if (full && !KeReadStateEvent(a->full) && !KeReadStateEvent(a->low)) stash_fill(a, STASH_STEP);
         }
         now = KeQueryInterruptTime();
         xr_get_stats(a->store, &st);
