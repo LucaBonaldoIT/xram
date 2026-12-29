@@ -21,7 +21,7 @@ for (;;) {
             [pscustomobject]@{ Boot = $o.LastBootUpTime.Ticks; Hash = (Get-FileHash $p).Hash; Tool = (Get-FileHash "C:\Program Files\xram\xramctl.exe").Hash; Commit = [int]($o.TotalVirtualMemorySize / 1KB); Ram = [int]($o.TotalVisibleMemorySize / 1KB); Service = "$((Get-Service xramswap).Status)"; Log = (Get-Content 'C:\Program Files\xram\xram.log' -Tail 3) -join ' | ' }
         }
         Remove-PSSession $s
-        if ($r.Boot -ne $before -and $r.Commit -gt $r.Ram + 1024) { break }
+        if ($r.Boot -ne $before -and $r.Service -eq "Running" -and $r.Commit -gt $r.Ram + 128) { break }
     } catch { }
     if ((Get-Date) -gt $end) { throw "The VM did not come back with swap on. Last state: $($r | Out-String)" }
     Start-Sleep 1
