@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+CatalogFile = xram.cat
+DriverVer   = 12/29/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+xram.sys = 1
+
+[Manufacturer]
+%Provider% = Models,NTamd64.10.0...19041
+
+[Models.NTamd64.10.0...19041]
+%DeviceDesc% = Install,Root\xram
+
+[Install.NT]
+CopyFiles = Files
+
+[Files]
+xram.sys
+
+[Install.NT.Services]
+AddService = xram,2,Service
+
+[Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\xram.sys
+AddReg        = ServiceReg
+
+[ServiceReg]
+HKR,Parameters,BusType,0x00010001,14
+HKR,Parameters,SizePercent,0x00010003,100
+HKR,Parameters\PnpInterface,"0",0x00010001,1
+
+[Strings]
+Provider   = "xram project"
+DiskName   = "xram installation files"
+DeviceDesc = "xram compressed RAM disk"

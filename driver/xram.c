@@ -1,0 +1,499 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Luca Bonaldo */
+/* xram driver: a StorPort virtual miniport exposing one 4 KiB-sector disk whose
+ * contents live in the xram engine.
+ *
+ * Reads, writes and unmaps are queued to worker threads, because StorPort may
+ * call us at DISPATCH_LEVEL. Nothing on that path allocates working memory or
+ * touches pageable code or data: it has to work while Windows is out of memory. */
+#include "../core/xr_core.h"
+#include <storport.h>
+#include <ntddscsi.h>
+#include "xram_ioctl.h"
+
+#define MB (1024ull * 1024)
+#define MAX_WORKERS 32u
+#define MAX_TRANSFER (1024u * 1024)
+#define MAX_UNMAP_BLOCKS 65536u
+#define RETRY_MS 50
+#define RETRY_COUNT 200         /* 10 s, well below the 60 s disk timeout */
+
+typedef struct {
+    LIST_ENTRY link;
+    PSCSI_REQUEST_BLOCK srb;
+} srb_ext;
+
+typedef struct adapter adapter;
+
+typedef struct {
+    adapter *a;
+    xr_worker *w;
+    PETHREAD thread;
+} worker_t;
+
+struct adapter {
+    xr_store *store;
+    uint64_t pages;
+    KSPIN_LOCK qlock;
+    LIST_ENTRY queue;
+    KSEMAPHORE qsem;
+    KEVENT maint;
+    volatile LONG stop;
+    ULONG nworkers;
+    worker_t workers[MAX_WORKERS];
+    PETHREAD maint_thread;
+};
+
+static struct { ULONG percent, size_mb, limit_mb, reserve_mb, level; } g_cfg = { 100, 0, 0, 64, 1 };
+
+DRIVER_INITIALIZE DriverEntry;
+
+/* ---- engine platform layer ---------------------------------------------- */
+
+void *xr_big_alloc(size_t n) { return ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, n, XR_TAG); }
+void xr_big_free(void *p, size_t n) { UNREFERENCED_PARAMETER(n); ExFreePoolWithTag(p, XR_TAG); }
+void *xr_block_alloc(void) { return ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, XR_BLOCK, XR_TAG); }
+void xr_block_free(void *p) { ExFreePoolWithTag(p, XR_TAG); }
+void xr_panic(const char *why, uint64_t a, uint64_t b) { KeBugCheckEx(0x5852414D /* XRAM */, (ULONG_PTR)why, (ULONG_PTR)a, (ULONG_PTR)b, 0); }
+
+/* zstd refers to these, but static contexts never call them. */
+void *__cdecl malloc(size_t n) { UNREFERENCED_PARAMETER(n); return NULL; }
+void *__cdecl calloc(size_t n, size_t m) { UNREFERENCED_PARAMETER(n); UNREFERENCED_PARAMETER(m); return NULL; }
+void __cdecl free(void *p) { if (p) xr_panic("free", (uint64_t)(ULONG_PTR)p, 0); }
+
+/* ---- SCSI helpers ------------------------------------------------------- */
+
+static uint32_t be32(const UCHAR *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static uint64_t be64(const UCHAR *p) { return (uint64_t)be32(p) << 32 | be32(p + 4); }
+static void put32(UCHAR *p, uint32_t v) { p[0] = (UCHAR)(v >> 24); p[1] = (UCHAR)(v >> 16); p[2] = (UCHAR)(v >> 8); p[3] = (UCHAR)v; }
+static void put64(UCHAR *p, uint64_t v) { put32(p, (uint32_t)(v >> 32)); put32(p + 4, (uint32_t)v); }
+
+static void complete(adapter *a, PSCSI_REQUEST_BLOCK srb, UCHAR status)
+{
+    srb->SrbStatus = status;
+    StorPortNotification(RequestComplete, a, srb);
+}
+
+static UCHAR sense(PSCSI_REQUEST_BLOCK srb, UCHAR key, UCHAR asc, UCHAR ascq)
+{
+    UCHAR s[18] = { 0 };
+    srb->DataTransferLength = 0;
+    srb->ScsiStatus = SCSISTAT_CHECK_CONDITION;
+    if (!srb->SenseInfoBuffer || !srb->SenseInfoBufferLength) return SRB_STATUS_ERROR;
+    s[0] = 0x70; s[2] = key; s[7] = 10; s[12] = asc; s[13] = ascq;
+    if (srb->SenseInfoBufferLength > sizeof s) srb->SenseInfoBufferLength = sizeof s;
+    RtlCopyMemory(srb->SenseInfoBuffer, s, srb->SenseInfoBufferLength);
+    return SRB_STATUS_ERROR | SRB_STATUS_AUTOSENSE_VALID;
+}
+
+static UCHAR bad_cdb(PSCSI_REQUEST_BLOCK srb) { return sense(srb, 5, 0x24, 0); }
+
+/* Copy a small response, truncated to what the caller has room for. */
+static UCHAR reply(PSCSI_REQUEST_BLOCK srb, const void *data, ULONG n)
+{
+    if (!srb->DataBuffer) return bad_cdb(srb);
+    if (n > srb->DataTransferLength) n = srb->DataTransferLength;
+    RtlCopyMemory(srb->DataBuffer, data, n);
+    srb->DataTransferLength = n;
+    return SRB_STATUS_SUCCESS;
+}
+
+static UCHAR inquiry(PSCSI_REQUEST_BLOCK srb)
+{
+    UCHAR b[64] = { 0 };
+    ULONG n;
+    if (!(srb->Cdb[1] & 1)) {
+        b[2] = 6;                               /* SPC-4 */
+        b[3] = 2;
+        b[4] = 31;
+        b[7] = 2;                               /* command queueing */
+        RtlCopyMemory(b + 8, XRAM_VENDOR XRAM_PRODUCT "0001", 28);
+        return reply(srb, b, 36);
+    }
+    b[1] = srb->Cdb[2];
+    switch (srb->Cdb[2]) {
+    case 0x00: { static const UCHAR pages[] = { 0x00, 0x80, 0x83, 0xB0, 0xB1, 0xB2 };
+                 n = sizeof pages; RtlCopyMemory(b + 4, pages, n); break; }
+    case 0x80: n = 8; RtlCopyMemory(b + 4, "XRAM0001", n); break;
+    case 0x83: b[4] = 2; b[5] = 1; b[7] = 16; RtlCopyMemory(b + 8, XRAM_VENDOR "disk0001", 16); n = 20; break;
+    case 0xB0: put32(b + 20, MAX_UNMAP_BLOCKS); put32(b + 24, 256); put32(b + 28, 1); n = 60; break;
+    case 0xB1: b[5] = 1; n = 60; break;         /* not a rotating disk */
+    case 0xB2: b[5] = 0x84; b[6] = 2; n = 4; break; /* UNMAP; unmapped reads as zero; thin */
+    default: return bad_cdb(srb);
+    }
+    b[3] = (UCHAR)n;
+    return reply(srb, b, n + 4);
+}
+
+static UCHAR io_control(adapter *a, PSCSI_REQUEST_BLOCK srb)
+{
+    SRB_IO_CONTROL *c = (SRB_IO_CONTROL *)srb->DataBuffer;
+    if (!c || srb->DataTransferLength < sizeof *c) return SRB_STATUS_INVALID_REQUEST;
+    if (RtlCompareMemory(c->Signature, XRAM_SIGNATURE, 8) != 8) return SRB_STATUS_INVALID_REQUEST;
+    if (c->ControlCode != XRAM_CTL_STATS || srb->DataTransferLength < sizeof *c + sizeof(xr_stats)) {
+        c->ReturnCode = 1;
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+    xr_get_stats(a->store, (xr_stats *)(c + 1));
+    c->Length = sizeof(xr_stats);
+    c->ReturnCode = 0;
+    srb->DataTransferLength = sizeof *c + sizeof(xr_stats);
+    return SRB_STATUS_SUCCESS;
+}
+
+/* ---- data path (worker threads, PASSIVE_LEVEL) -------------------------- */
+
+static void sleep_ms(LONG ms)
+{
+    LARGE_INTEGER t;
+    t.QuadPart = -10000ll * ms;
+    KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
+static UCHAR do_rw(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb, uint64_t lba, uint32_t count, int write)
+{
+    UCHAR *va = NULL;
+    uint32_t i, tries = 0;
+    int r;
+
+    if (lba > a->pages || count > a->pages - lba) return sense(srb, 5, 0x21, 0);
+    if ((uint64_t)count * XR_PAGE > srb->DataTransferLength) return bad_cdb(srb);
+    srb->DataTransferLength = count * XR_PAGE;
+    if (!count) return SRB_STATUS_SUCCESS;
+    /* Mapping the buffer can fail for a moment when memory is short. */
+    while (StorPortGetSystemAddress(a, srb, (PVOID *)&va) != STOR_STATUS_SUCCESS || !va) {
+        if (++tries > RETRY_COUNT) return sense(srb, 4, 0x44, 0);
+        sleep_ms(RETRY_MS);
+    }
+    for (i = 0; i < count; i++) {
+        UCHAR *p = va + (size_t)i * XR_PAGE;
+        if (!write) {
+            r = xr_load_page(a->store, w, lba + i, p);
+            if (r != XR_OK) return sense(srb, 3, 0x11, 0);
+            continue;
+        }
+        while ((r = xr_store_page(a->store, w, lba + i, p)) == XR_NOMEM && tries < RETRY_COUNT && !a->stop) {
+            tries++;
+            KeSetEvent(&a->maint, 0, FALSE);
+            sleep_ms(RETRY_MS);
+        }
+        if (r != XR_OK) return sense(srb, 7, 0x27, 7); /* space allocation failed */
+    }
+    if (write) KeSetEvent(&a->maint, 0, FALSE);
+    return SRB_STATUS_SUCCESS;
+}
+
+static UCHAR do_unmap(adapter *a, PSCSI_REQUEST_BLOCK srb)
+{
+    UCHAR *p = (UCHAR *)srb->DataBuffer;
+    ULONG n, off;
+    if (srb->DataTransferLength < 8 || !p) return bad_cdb(srb);
+    if (StorPortGetSystemAddress(a, srb, (PVOID *)&p) != STOR_STATUS_SUCCESS || !p) return sense(srb, 4, 0x44, 0);
+    n = (ULONG)p[2] << 8 | p[3];
+    if (n > srb->DataTransferLength - 8) return bad_cdb(srb);
+    for (off = 8; off + 16 <= n + 8; off += 16)
+        if (xr_discard(a->store, be64(p + off), be32(p + off + 8)) != XR_OK) return sense(srb, 5, 0x21, 0);
+    return SRB_STATUS_SUCCESS;
+}
+
+static UCHAR execute(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb)
+{
+    const UCHAR *c = srb->Cdb;
+    switch (c[0]) {
+    case SCSIOP_READ:    return do_rw(a, w, srb, be32(c + 2), (uint32_t)c[7] << 8 | c[8], 0);
+    case SCSIOP_WRITE:   return do_rw(a, w, srb, be32(c + 2), (uint32_t)c[7] << 8 | c[8], 1);
+    case SCSIOP_READ12:  return do_rw(a, w, srb, be32(c + 2), be32(c + 6), 0);
+    case SCSIOP_WRITE12: return do_rw(a, w, srb, be32(c + 2), be32(c + 6), 1);
+    case SCSIOP_READ16:  return do_rw(a, w, srb, be64(c + 2), be32(c + 10), 0);
+    case SCSIOP_WRITE16: return do_rw(a, w, srb, be64(c + 2), be32(c + 10), 1);
+    case SCSIOP_UNMAP:   return do_unmap(a, srb);
+    }
+    return bad_cdb(srb);
+}
+
+static PSCSI_REQUEST_BLOCK dequeue(adapter *a)
+{
+    PSCSI_REQUEST_BLOCK srb = NULL;
+    KIRQL q;
+    KeAcquireSpinLock(&a->qlock, &q);
+    if (!IsListEmpty(&a->queue)) srb = CONTAINING_RECORD(RemoveHeadList(&a->queue), srb_ext, link)->srb;
+    KeReleaseSpinLock(&a->qlock, q);
+    return srb;
+}
+
+static KSTART_ROUTINE worker_main;
+static VOID worker_main(PVOID ctx)
+{
+    worker_t *me = (worker_t *)ctx;
+    adapter *a = me->a;
+    PSCSI_REQUEST_BLOCK srb;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 1);
+    for (;;) {
+        KeWaitForSingleObject(&a->qsem, Executive, KernelMode, FALSE, NULL);
+        srb = dequeue(a);
+        if (srb) complete(a, srb, execute(a, me->w, srb));
+        else if (a->stop) break;
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* Keeps the reserve full, and compacts when blocks are poorly filled. */
+static KSTART_ROUTINE maint_main;
+static VOID maint_main(PVOID ctx)
+{
+    adapter *a = (adapter *)ctx;
+    LARGE_INTEGER t;
+    int64_t last_nomem = 0;
+    ULONGLONG next = 0;
+    t.QuadPart = -10000000ll;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    while (!a->stop) {
+        xr_stats st;
+        ULONGLONG now;
+        KeWaitForSingleObject(&a->maint, Executive, KernelMode, FALSE, &t);
+        xr_refill(a->store);
+        now = KeQueryInterruptTime();
+        if (now < next) continue;
+        xr_get_stats(a->store, &st);
+        if (st.err_nomem != last_nomem ||
+            st.mem_bytes - st.reserve_bytes > st.compr_bytes + st.compr_bytes / 4 + 16 * (int64_t)MB) {
+            xr_compact(a->store);
+            last_nomem = st.err_nomem;
+            next = now + 2500000;               /* at most every 250 ms */
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* ---- adapter life cycle -------------------------------------------------- */
+
+static void adapter_stop(adapter *a)
+{
+    ULONG i;
+    if (!a->store) return;
+    InterlockedExchange(&a->stop, 1);
+    KeReleaseSemaphore(&a->qsem, 0, MAX_WORKERS, FALSE);
+    KeSetEvent(&a->maint, 0, FALSE);
+    for (i = 0; i < MAX_WORKERS; i++) {
+        if (a->workers[i].thread) {
+            KeWaitForSingleObject(a->workers[i].thread, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(a->workers[i].thread);
+        }
+        xr_worker_destroy(a->workers[i].w);
+    }
+    if (a->maint_thread) {
+        KeWaitForSingleObject(a->maint_thread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(a->maint_thread);
+    }
+    xr_destroy(a->store);
+    RtlZeroMemory(a, sizeof *a);
+}
+
+static PETHREAD start_thread(PKSTART_ROUTINE fn, void *ctx)
+{
+    HANDLE h;
+    PETHREAD t = NULL;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, fn, ctx))) return NULL;
+    ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&t, NULL);
+    ZwClose(h);
+    return t;
+}
+
+static uint64_t ram_bytes(void)
+{
+    uint64_t total = 0;
+    PPHYSICAL_MEMORY_RANGE r = MmGetPhysicalMemoryRanges();
+    ULONG i;
+    if (!r) return 0;
+    for (i = 0; r[i].BaseAddress.QuadPart || r[i].NumberOfBytes.QuadPart; i++) total += r[i].NumberOfBytes.QuadPart;
+    ExFreePool(r);
+    return total;
+}
+
+static ULONG find_adapter(PVOID ext, PVOID hw, PVOID bus, PVOID lower, PCHAR arg, PPORT_CONFIGURATION_INFORMATION ci, PBOOLEAN again)
+{
+    adapter *a = (adapter *)ext;
+    uint64_t bytes;
+    ULONG i;
+    UNREFERENCED_PARAMETER(hw); UNREFERENCED_PARAMETER(bus); UNREFERENCED_PARAMETER(lower); UNREFERENCED_PARAMETER(arg);
+
+    *again = FALSE;
+    ci->VirtualDevice = TRUE;
+    ci->MaximumTransferLength = MAX_TRANSFER;
+    ci->NumberOfPhysicalBreaks = MAX_TRANSFER / PAGE_SIZE + 1;
+    ci->AlignmentMask = FILE_LONG_ALIGNMENT;
+    ci->NumberOfBuses = 1;
+    ci->MaximumNumberOfTargets = 1;
+    ci->MaximumNumberOfLogicalUnits = 1;
+    ci->ScatterGather = TRUE;
+    ci->Master = TRUE;
+    ci->CachesData = FALSE;
+    ci->SynchronizationModel = StorSynchronizeFullDuplex;
+    if (a->store) return SP_RETURN_FOUND;       /* restarted: keep the contents */
+
+    bytes = g_cfg.size_mb ? g_cfg.size_mb * MB : ram_bytes() / 100 * g_cfg.percent;
+    bytes -= bytes % MB;
+    if (bytes < 32 * MB) return SP_RETURN_ERROR;
+    KeInitializeSpinLock(&a->qlock);
+    InitializeListHead(&a->queue);
+    KeInitializeSemaphore(&a->qsem, 0, MAXLONG);
+    KeInitializeEvent(&a->maint, SynchronizationEvent, FALSE);
+    a->pages = bytes / XR_PAGE;
+    if (xr_create(&a->store, a->pages, g_cfg.limit_mb * MB, g_cfg.reserve_mb * MB) != XR_OK) { a->store = NULL; return SP_RETURN_ERROR; }
+
+    a->nworkers = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    if (a->nworkers > MAX_WORKERS) a->nworkers = MAX_WORKERS;
+    for (i = 0; i < a->nworkers; i++) {
+        worker_t *w = &a->workers[i];
+        w->a = a;
+        w->w = xr_worker_create((int)g_cfg.level);
+        if (w->w) w->thread = start_thread(worker_main, w);
+        if (!w->thread) { adapter_stop(a); return SP_RETURN_ERROR; }
+    }
+    a->maint_thread = start_thread(maint_main, a);
+    if (!a->maint_thread) { adapter_stop(a); return SP_RETURN_ERROR; }
+    return SP_RETURN_FOUND;
+}
+
+static BOOLEAN hw_initialize(PVOID ext) { UNREFERENCED_PARAMETER(ext); return TRUE; }
+
+/* Fail what is still queued; requests already with a worker finish by themselves. */
+static BOOLEAN hw_reset(PVOID ext, ULONG path)
+{
+    adapter *a = (adapter *)ext;
+    PSCSI_REQUEST_BLOCK srb;
+    UNREFERENCED_PARAMETER(path);
+    if (a->store)
+        while ((srb = dequeue(a)) != NULL) complete(a, srb, SRB_STATUS_BUS_RESET);
+    return TRUE;
+}
+
+static BOOLEAN hw_start_io(PVOID ext, PSCSI_REQUEST_BLOCK srb)
+{
+    adapter *a = (adapter *)ext;
+    UCHAR b[32] = { 0 }, st;
+    srb_ext *x;
+    KIRQL q;
+
+    srb->ScsiStatus = SCSISTAT_GOOD;
+    switch (srb->Function) {
+    case SRB_FUNCTION_EXECUTE_SCSI: break;
+    case SRB_FUNCTION_IO_CONTROL: complete(a, srb, io_control(a, srb)); return TRUE;
+    case SRB_FUNCTION_RESET_BUS:
+    case SRB_FUNCTION_RESET_DEVICE:
+    case SRB_FUNCTION_RESET_LOGICAL_UNIT: hw_reset(ext, 0); complete(a, srb, SRB_STATUS_SUCCESS); return TRUE;
+    case SRB_FUNCTION_FLUSH:
+    case SRB_FUNCTION_SHUTDOWN:
+    case SRB_FUNCTION_PNP:
+    case SRB_FUNCTION_POWER: complete(a, srb, SRB_STATUS_SUCCESS); return TRUE;
+    default: complete(a, srb, SRB_STATUS_INVALID_REQUEST); return TRUE;
+    }
+    if (srb->PathId || srb->TargetId || srb->Lun) { complete(a, srb, SRB_STATUS_NO_DEVICE); return TRUE; }
+
+    switch (srb->Cdb[0]) {
+    case SCSIOP_READ: case SCSIOP_WRITE: case SCSIOP_READ12: case SCSIOP_WRITE12:
+    case SCSIOP_READ16: case SCSIOP_WRITE16: case SCSIOP_UNMAP:
+        x = (srb_ext *)srb->SrbExtension;
+        x->srb = srb;
+        KeAcquireSpinLock(&a->qlock, &q);
+        InsertTailList(&a->queue, &x->link);
+        KeReleaseSpinLock(&a->qlock, q);
+        KeReleaseSemaphore(&a->qsem, IO_DISK_INCREMENT, 1, FALSE);
+        return TRUE;
+    case SCSIOP_TEST_UNIT_READY: case SCSIOP_START_STOP_UNIT: case SCSIOP_MEDIUM_REMOVAL:
+    case SCSIOP_SYNCHRONIZE_CACHE: case SCSIOP_SYNCHRONIZE_CACHE16:
+    case SCSIOP_VERIFY: case SCSIOP_VERIFY16:
+        srb->DataTransferLength = 0;
+        st = SRB_STATUS_SUCCESS;
+        break;
+    case SCSIOP_INQUIRY: st = inquiry(srb); break;
+    case SCSIOP_READ_CAPACITY:
+        put32(b, a->pages - 1 > 0xFFFFFFFE ? 0xFFFFFFFF : (uint32_t)(a->pages - 1));
+        put32(b + 4, XR_PAGE);
+        st = reply(srb, b, 8);
+        break;
+    case SCSIOP_READ_CAPACITY16:
+        put64(b, a->pages - 1);
+        put32(b + 8, XR_PAGE);
+        b[14] = 0xC0;                           /* thin; unmapped reads as zero */
+        st = reply(srb, b, 32);
+        break;
+    case SCSIOP_MODE_SENSE:   b[0] = 3; st = reply(srb, b, 4); break;
+    case SCSIOP_MODE_SENSE10: b[1] = 6; st = reply(srb, b, 8); break;
+    case SCSIOP_REPORT_LUNS:  b[3] = 8; st = reply(srb, b, 16); break;
+    default: st = sense(srb, 5, 0x20, 0);
+    }
+    complete(a, srb, st);
+    return TRUE;
+}
+
+/* Contents are only released on removal, never on a power change. */
+static SCSI_ADAPTER_CONTROL_STATUS hw_control(PVOID ext, SCSI_ADAPTER_CONTROL_TYPE type, PVOID param)
+{
+    UNREFERENCED_PARAMETER(ext);
+    if (type == ScsiQuerySupportedControlTypes) {
+        PSCSI_SUPPORTED_CONTROL_TYPE_LIST l = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)param;
+        if (l->MaxControlType > ScsiQuerySupportedControlTypes) l->SupportedTypeList[ScsiQuerySupportedControlTypes] = TRUE;
+        if (l->MaxControlType > ScsiStopAdapter) l->SupportedTypeList[ScsiStopAdapter] = TRUE;
+        if (l->MaxControlType > ScsiRestartAdapter) l->SupportedTypeList[ScsiRestartAdapter] = TRUE;
+    }
+    return ScsiAdapterControlSuccess;
+}
+
+static VOID hw_free(PVOID ext) { adapter_stop((adapter *)ext); }
+
+static void read_config(PUNICODE_STRING path)
+{
+    static const struct { PCWSTR name; ULONG *v, lo, hi; } p[] = {
+        { L"SizePercent", &g_cfg.percent, 1, 400 }, { L"SizeMB", &g_cfg.size_mb, 0, 1024 * 1024 },
+        { L"LimitMB", &g_cfg.limit_mb, 0, 1024 * 1024 }, { L"ReserveMB", &g_cfg.reserve_mb, 1, 4096 },
+        { L"Level", &g_cfg.level, 1, 3 },
+    };
+    OBJECT_ATTRIBUTES oa;
+    HANDLE svc, h;
+    UNICODE_STRING sub = RTL_CONSTANT_STRING(L"Parameters");
+    ULONG i;
+    InitializeObjectAttributes(&oa, path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&svc, KEY_READ, &oa))) return;
+    InitializeObjectAttributes(&oa, &sub, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, svc, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&h, KEY_READ, &oa))) {
+        for (i = 0; i < RTL_NUMBER_OF(p); i++) {
+            UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 8];
+            KEY_VALUE_PARTIAL_INFORMATION *v = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+            UNICODE_STRING name;
+            ULONG n;
+            RtlInitUnicodeString(&name, p[i].name);
+            if (NT_SUCCESS(ZwQueryValueKey(h, &name, KeyValuePartialInformation, v, sizeof buf, &n)) &&
+                v->Type == REG_DWORD && v->DataLength == 4) {
+                ULONG x = *(ULONG UNALIGNED *)v->Data;
+                if (x >= p[i].lo && x <= p[i].hi) *p[i].v = x;
+            }
+        }
+        ZwClose(h);
+    }
+    ZwClose(svc);
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
+{
+    VIRTUAL_HW_INITIALIZATION_DATA d;
+    read_config(path);
+    RtlZeroMemory(&d, sizeof d);
+    d.HwInitializationDataSize = sizeof d;
+    d.AdapterInterfaceType = Internal;
+    d.HwInitialize = hw_initialize;
+    d.HwStartIo = hw_start_io;
+    d.HwFindAdapter = find_adapter;
+    d.HwResetBus = hw_reset;
+    d.HwAdapterControl = hw_control;
+    d.HwFreeAdapterResources = hw_free;
+    d.DeviceExtensionSize = sizeof(adapter);
+    d.SrbExtensionSize = sizeof(srb_ext);
+    d.MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
+    d.TaggedQueuing = TRUE;
+    d.AutoRequestSense = TRUE;
+    d.MultipleRequestPerLu = TRUE;
+    return StorPortInitialize(drv, path, (PHW_INITIALIZATION_DATA)&d, NULL);
+}

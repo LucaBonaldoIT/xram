@@ -4,14 +4,15 @@ param(
     [Parameter(Mandatory)][string]$Iso,
     [string]$Name = 'xram-test',
     [int]$ImageIndex = 6,
-    [int64]$Memory = 6GB
+    [int64]$Memory = 6GB,
+    [switch]$ReuseDisk   # continue with an existing disk that already holds Windows
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot)
 $dir = Join-Path $root 'out\vm'
 $vhd = Join-Path $dir "$Name.vhdx"
 if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "VM $Name already exists" }
-if (Test-Path $vhd) { throw "$vhd already exists" }
+if ((Test-Path $vhd) -and -not $ReuseDisk) { throw "$vhd already exists" }
 New-Item -ItemType Directory -Force $dir | Out-Null
 
 function Invoke-Native([string]$exe, [string[]]$a) {
@@ -26,6 +27,11 @@ $pw = 'Xr1-' + [guid]::NewGuid().ToString('N').Substring(0, 16)
 $hive = 'HKLM\XRVM_SYSTEM'
 $isoMounted = $false; $vhdMounted = $false; $hiveLoaded = $false
 try {
+  if ($ReuseDisk) {
+    $disk = Mount-VHD $vhd -Passthru | Get-Disk; $vhdMounted = $true
+    $w = ($disk | Get-Partition | Where-Object Type -eq "Basic" | Select-Object -Last 1).DriveLetter
+    if (-not $w -or -not (Test-Path "${w}:\Windows\System32\ntoskrnl.exe")) { throw "no Windows on $vhd" }
+  } else {
     $img = Mount-DiskImage $Iso -Access ReadOnly -PassThru; $isoMounted = $true
     $wim = "$(($img | Get-Volume).DriveLetter):\sources\install.wim"
 
@@ -49,12 +55,18 @@ try {
     $bcd = "${e}:\EFI\Microsoft\Boot\BCD"
     Invoke-Native bcdedit @('/store', $bcd, '/set', '{default}', 'testsigning', 'on')
     Invoke-Native bcdedit @('/store', $bcd, '/set', '{default}', 'recoveryenabled', 'no')
+  }
 
     Invoke-Native reg @('load', $hive, "${w}:\Windows\System32\config\SYSTEM"); $hiveLoaded = $true
-    $mm = "$hive\ControlSet001\Control\Session Manager\Memory Management"
-    Invoke-Native reg @('add', $mm, '/v', 'PagingFiles', '/t', 'REG_MULTI_SZ', '/d', '', '/f')
-    Invoke-Native reg @('add', "$hive\ControlSet001\Control\CI\Policy", '/v', 'VerifiedAndReputablePolicyState', '/t', 'REG_DWORD', '/d', '0', '/f')
-    Invoke-Native reg @('add', "$hive\ControlSet001\Control\Session Manager\Power", '/v', 'HiberbootEnabled', '/t', 'REG_DWORD', '/d', '0', '/f')
+    # Not reg.exe: PowerShell 5.1 drops empty arguments, and reg then waits for input.
+    $cs = "HKLM:\XRVM_SYSTEM\ControlSet001\Control"
+    function Set-Value([string]$key, [string]$name, $type, $value) {
+        if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+        New-ItemProperty -Path $key -Name $name -PropertyType $type -Value $value -Force | Out-Null
+    }
+    Set-Value "$cs\Session Manager\Memory Management" "PagingFiles" MultiString ([string[]]@())
+    Set-Value "$cs\CI\Policy" "VerifiedAndReputablePolicyState" DWord 0
+    Set-Value "$cs\Session Manager\Power" "HiberbootEnabled" DWord 0
 
     $xml = @"
 <?xml version="1.0" encoding="utf-8"?>
@@ -80,7 +92,7 @@ try {
     [IO.File]::WriteAllText("${w}:\Windows\Panther\unattend.xml", $xml)
 }
 finally {
-    if ($hiveLoaded) { [gc]::Collect(); Start-Sleep 1; & reg unload $hive | Out-Null; if ($LASTEXITCODE) { Write-Warning "could not unload $hive" } }
+    if ($hiveLoaded) { [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep 1; & reg unload $hive | Out-Null; if ($LASTEXITCODE) { Write-Warning "could not unload $hive" } }
     if ($vhdMounted) { Dismount-VHD $vhd }
     if ($isoMounted) { Dismount-DiskImage $Iso | Out-Null }
 }
