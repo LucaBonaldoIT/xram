@@ -7,17 +7,22 @@ permissions:
   contents: read
 jobs:
   engine:
-    name: Engine tests
+    name: Engine tests (${{ matrix.variant }})
     runs-on: windows-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: rel
+            corpus: C:\Windows\System32\shell32.dll C:\Windows\explorer.exe
+          - variant: asan
+            corpus: ''
     steps:
       - uses: actions/checkout@v4
       - name: Build
         shell: cmd
-        run: build-tests.cmd
-      - name: Run (optimised)
+        run: build-tests.cmd ${{ matrix.variant }}
+      - name: Run
         shell: cmd
-        run: out\rel\core_test.exe 20 C:\Windows\System32\shell32.dll C:\Windows\explorer.exe
-      - name: Run (AddressSanitizer)
-        shell: cmd
-        run: out\asan\core_test.exe 20
+        run: out\${{ matrix.variant }}\core_test.exe 20 ${{ matrix.corpus }}

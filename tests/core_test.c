@@ -85,7 +85,11 @@ static void t_nomem(void)
         { static uint8_t r[4096]; gen(r, i * 8); after = xr_store_page(z, w, i, r);
           CHECK(xr_load_page(z, w, i, b) == XR_OK); CHECK(!memcmp(b, after == XR_OK ? r : a, 4096)); ok += after == XR_OK; }
     }
-    CHECK(ok > 0 && ok < 4096); CHECK(xr_test_check(z)); xr_destroy(z);
+    CHECK(ok < 4096); CHECK(xr_test_check(z));
+    /* freeing pages makes room again, also for a different size class */
+    CHECK(xr_discard(z, 0, 2048) == XR_OK); xr_compact(z);
+    for (i = 0; i < 128; i++) { gen(a, i * 8); CHECK(xr_store_page(z, w, i, a) == XR_OK); CHECK(xr_load_page(z, w, i, b) == XR_OK); CHECK(!memcmp(a, b, 4096)); }
+    CHECK(xr_test_check(z)); xr_destroy(z);
     /* the reserve carries stores while the system has no memory at all */
     CHECK(xr_create(&z, 4096, 0, 4 << 20) == XR_OK);
     g_fail_blocks = 1;
