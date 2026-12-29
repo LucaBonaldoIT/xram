@@ -1,0 +1,6 @@
+out/
+*.pfx
+*.pvk
+*.vhdx
+*.iso
+.vs/
