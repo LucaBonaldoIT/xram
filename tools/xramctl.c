@@ -11,6 +11,7 @@
 #include <winternl.h>
 #include <setupapi.h>
 #include <newdev.h>
+#include <objbase.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,7 +79,10 @@ static int find_disk(void)
 
 static int get_stats(int disk, xr_stats *st)
 {
+#pragma pack(push, 4)       /* the reply follows the 28-byte header directly */
     struct { SRB_IO_CONTROL c; xr_stats s; } io = { 0 };
+#pragma pack(pop)
+    C_ASSERT(sizeof io == sizeof(SRB_IO_CONTROL) + sizeof(xr_stats));
     SCSI_ADDRESS sa = { sizeof sa };
     HANDLE h = open_disk(disk, GENERIC_READ | GENERIC_WRITE);
     wchar_t p[32];
@@ -99,7 +103,7 @@ static int get_stats(int disk, xr_stats *st)
     ok = DeviceIoControl(h, IOCTL_SCSI_MINIPORT, &io, sizeof io, &io, sizeof io, &n, NULL);
     CloseHandle(h);
     if (!ok || io.c.ReturnCode) return 0;
-    *st = io.s;
+    memcpy(st, &io.s, sizeof *st);
     return 1;
 }
 
