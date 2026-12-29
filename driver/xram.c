@@ -17,10 +17,13 @@
 #define MAX_UNMAP_BLOCKS 65536u
 #define RETRY_MS 50
 #define RETRY_COUNT 200         /* 10 s, well below the 60 s disk timeout */
+#define PENDING 0xFF            /* not an SRB status: the write was set aside */
 
 typedef struct {
     LIST_ENTRY link;
     PSCSI_REQUEST_BLOCK srb;
+    uint32_t done;              /* pages already written */
+    ULONGLONG deadline;         /* 0 until the first time memory ran out */
 } srb_ext;
 
 typedef struct adapter adapter;
@@ -36,6 +39,7 @@ struct adapter {
     uint64_t pages;
     KSPIN_LOCK qlock;
     LIST_ENTRY queue;
+    LIST_ENTRY waiting;         /* writes that found no memory; retried by maint_main */
     KSEMAPHORE qsem;
     KEVENT maint;
     volatile LONG stop;
@@ -153,6 +157,7 @@ static void sleep_ms(LONG ms)
 static UCHAR do_rw(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb, uint64_t lba, uint32_t count, int write)
 {
     UCHAR *va = NULL;
+    srb_ext *x = (srb_ext *)srb->SrbExtension;
     uint32_t i, tries = 0;
     int r;
 
@@ -165,19 +170,25 @@ static UCHAR do_rw(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb, uint64_t l
         if (++tries > RETRY_COUNT) return sense(srb, 4, 0x44, 0);
         sleep_ms(RETRY_MS);
     }
-    for (i = 0; i < count; i++) {
+    for (i = write ? x->done : 0; i < count; i++) {
         UCHAR *p = va + (size_t)i * XR_PAGE;
         if (!write) {
             r = xr_load_page(a->store, w, lba + i, p);
             if (r != XR_OK) return sense(srb, 3, 0x11, 0);
             continue;
         }
-        while ((r = xr_store_page(a->store, w, lba + i, p)) == XR_NOMEM && tries < RETRY_COUNT && !a->stop) {
-            tries++;
-            KeSetEvent(&a->maint, 0, FALSE);
-            sleep_ms(RETRY_MS);
+        r = xr_store_page(a->store, w, lba + i, p);
+        if (r == XR_NOMEM) {
+            /* Never wait here: the workers must stay free for reads, which is
+             * how Windows gets to finish work and release memory. */
+            ULONGLONG now = KeQueryInterruptTime();
+            if (!x->deadline) x->deadline = now + RETRY_MS * RETRY_COUNT * 10000ull;
+            if (now < x->deadline) { x->done = i; return PENDING; }
         }
-        if (r != XR_OK) return sense(srb, 7, 0x27, 7); /* space allocation failed */
+        /* A hardware error, so that crash codes tell it from a failed read
+         * (0xC0000185 and 0xC000009C). Not "space allocation failed" (7/27/07): Windows
+         * answers that by taking the disk offline, pagefile included. */
+        if (r != XR_OK) return sense(srb, 4, 0x44, 0);
     }
     if (write) KeSetEvent(&a->maint, 0, FALSE);
     return SRB_STATUS_SUCCESS;
@@ -231,21 +242,45 @@ static VOID worker_main(PVOID ctx)
     for (;;) {
         KeWaitForSingleObject(&a->qsem, Executive, KernelMode, FALSE, NULL);
         srb = dequeue(a);
-        if (srb) complete(a, srb, execute(a, me->w, srb));
-        else if (a->stop) break;
+        if (srb) {
+            UCHAR st = execute(a, me->w, srb);
+            if (st != PENDING) {
+                complete(a, srb, st);
+            } else {
+                KIRQL q;
+                KeAcquireSpinLock(&a->qlock, &q);
+                InsertTailList(&a->waiting, &((srb_ext *)srb->SrbExtension)->link);
+                KeReleaseSpinLock(&a->qlock, q);
+            }
+        } else if (a->stop) {
+            break;
+        }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-/* Keeps the reserve full, and compacts when blocks are poorly filled. */
+/* Queue the writes that were set aside again. Returns how many there were. */
+static LONG requeue_waiting(adapter *a)
+{
+    LONG n = 0;
+    KIRQL q;
+    KeAcquireSpinLock(&a->qlock, &q);
+    while (!IsListEmpty(&a->waiting)) { InsertTailList(&a->queue, RemoveHeadList(&a->waiting)); n++; }
+    KeReleaseSpinLock(&a->qlock, q);
+    if (n) KeReleaseSemaphore(&a->qsem, 0, n, FALSE);
+    return n;
+}
+
+/* Keeps the reserve full, retries writes that found no memory, and compacts
+ * when blocks are poorly filled. */
 static KSTART_ROUTINE maint_main;
 static VOID maint_main(PVOID ctx)
 {
     adapter *a = (adapter *)ctx;
     LARGE_INTEGER t;
     int64_t last_nomem = 0;
-    ULONGLONG next = 0;
-    t.QuadPart = -10000000ll;
+    ULONGLONG next = 0, retry = 0;
+    t.QuadPart = -10000ll * RETRY_MS;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     while (!a->stop) {
         xr_stats st;
@@ -253,6 +288,7 @@ static VOID maint_main(PVOID ctx)
         KeWaitForSingleObject(&a->maint, Executive, KernelMode, FALSE, &t);
         xr_refill(a->store);
         now = KeQueryInterruptTime();
+        if (now >= retry) { requeue_waiting(a); retry = now + RETRY_MS * 10000ull; }
         if (now < next) continue;
         xr_get_stats(a->store, &st);
         if (st.err_nomem != last_nomem ||
@@ -338,6 +374,7 @@ static ULONG find_adapter(PVOID ext, PVOID hw, PVOID bus, PVOID lower, PCHAR arg
     if (bytes < 32 * MB) return SP_RETURN_ERROR;
     KeInitializeSpinLock(&a->qlock);
     InitializeListHead(&a->queue);
+    InitializeListHead(&a->waiting);
     KeInitializeSemaphore(&a->qsem, 0, MAXLONG);
     KeInitializeEvent(&a->maint, SynchronizationEvent, FALSE);
     a->pages = bytes / XR_PAGE;
@@ -365,8 +402,9 @@ static BOOLEAN hw_reset(PVOID ext, ULONG path)
     adapter *a = (adapter *)ext;
     PSCSI_REQUEST_BLOCK srb;
     UNREFERENCED_PARAMETER(path);
-    if (a->store)
-        while ((srb = dequeue(a)) != NULL) complete(a, srb, SRB_STATUS_BUS_RESET);
+    if (!a->store) return TRUE;
+    requeue_waiting(a);
+    while ((srb = dequeue(a)) != NULL) complete(a, srb, SRB_STATUS_BUS_RESET);
     return TRUE;
 }
 
@@ -397,6 +435,8 @@ static BOOLEAN hw_start_io(PVOID ext, PSCSI_REQUEST_BLOCK srb)
     case SCSIOP_READ16: case SCSIOP_WRITE16: case SCSIOP_UNMAP:
         x = (srb_ext *)srb->SrbExtension;
         x->srb = srb;
+        x->done = 0;
+        x->deadline = 0;
         KeAcquireSpinLock(&a->qlock, &q);
         InsertTailList(&a->queue, &x->link);
         KeReleaseSpinLock(&a->qlock, q);

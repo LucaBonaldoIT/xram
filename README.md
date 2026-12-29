@@ -5,8 +5,9 @@
 
 zram for Windows: swap to zstd-compressed RAM instead of a disk.
 
-> **Early development. There is nothing to install yet.** The compression engine
-> exists; the Windows driver and the control tool do not. See [Status](#status).
+> **Early development, for test machines only.** xram works in a Windows 11
+> virtual machine, but it can crash Windows when RAM fills with data that does not
+> compress. It has not been tested on a physical PC. See [Status](#status).
 
 ## Goal
 
@@ -17,7 +18,7 @@ zram-size = ram
 compression-algorithm = zstd
 ```
 
-xram will add a virtual disk, as large as your RAM, whose contents are kept
+xram adds a virtual disk, as large as your RAM, whose contents are kept
 compressed in RAM. Windows then puts its pagefile on that disk. When memory runs
 short, pages are compressed instead of being written to an SSD.
 
@@ -28,10 +29,25 @@ uncompressed. The gain depends on how well your data compresses. If it compresse
 ## Status
 
 - [x] Compression engine
-- [ ] StorPort virtual disk driver
-- [ ] Control tool: install, uninstall, status
-- [ ] Virtual machine tests: memory exhaustion, reboots, Driver Verifier
+- [x] StorPort virtual disk driver
+- [x] Control tool: install, status
+- [x] Swap returns by itself after a reboot
+- [ ] Survive running completely out of memory (currently a blue screen)
+- [ ] Uninstall, sleep and hibernation: not tested yet
 - [ ] Testing on physical hardware
+
+First results, in a Windows 11 VM with 6 GB of RAM, a 6 GB xram disk, no other
+pagefile and Windows' own memory compression turned off:
+
+| Test | Result |
+|---|---|
+| Commit limit | 12.2 GB, up from 6.1 GB |
+| Program filling and re-checking 7,000 MB for 50 s | 1.19 million page checks, no wrong data |
+| Data held by xram at that point | 6,125 MB in 2,382 MB of RAM (2.57:1) |
+| 6,500 MB with Driver Verifier's standard checks | Passed |
+| 7,000 MB of random, incompressible data | **Windows crashes** (`0x4D`, no pages available) |
+
+The test data is synthetic, so real programs will compress differently.
 
 ## How the engine works
 
@@ -52,7 +68,8 @@ uncompressed. The gain depends on how well your data compresses. If it compresse
 - **Freed memory:** Windows is not known to report when a pagefile page is no
   longer needed, so compressed memory may stay near its peak until a reboot.
 - **Incompressible data:** without another pagefile, there is nowhere for data to
-  go once RAM is full.
+  go once RAM is full. Windows has no equivalent of Linux's OOM killer, and stops
+  with a blue screen.
 
 ## Build
 
@@ -63,12 +80,18 @@ build-tests.cmd
 out\rel\core_test.exe
 ```
 
+The driver also needs the Windows Driver Kit. `build-driver.cmd` and
+`build-tools.cmd` build it and the control tool, and `tests\sign-driver.ps1` makes
+a test-signed package.
+
 Smart App Control blocks locally built programs. If it is on, run the tests in a
 virtual machine; `tests\vm\create-vm.ps1` creates one with Hyper-V.
 
 | Folder | Contents |
 |---|---|
 | `core/` | Compression engine, shared by the driver and the tests |
+| `driver/` | StorPort virtual disk driver |
+| `tools/` | `xramctl`, the control tool and boot service |
 | `tests/` | Engine tests and test VM setup |
 | `third_party/` | [Zstandard](https://github.com/facebook/zstd) |
 
