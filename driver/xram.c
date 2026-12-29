@@ -16,7 +16,10 @@
 #define MAX_TRANSFER (1024u * 1024)
 #define MAX_UNMAP_BLOCKS 65536u
 #define RETRY_MS 50
-#define RETRY_COUNT 200         /* 10 s, well below the 60 s disk timeout */
+#define RETRY_COUNT 600         /* 30 s, well below the 60 s disk timeout */
+#define FULL_MS 1000            /* no gain for this long means memory is full */
+#define STASH_BLOCKS (64u * 16)  /* 64 MB, given back to Windows when memory is full */
+#define STASH_STEP (4u * 16)    /* 4 MB at a time */
 #define PENDING 0xFF            /* not an SRB status: the write was set aside */
 
 typedef struct {
@@ -42,6 +45,12 @@ struct adapter {
     LIST_ENTRY waiting;         /* writes that found no memory; retried by maint_main */
     KSEMAPHORE qsem;
     KEVENT maint;
+    PKEVENT full;               /* tells the xram service to free memory */
+    HANDLE full_handle;
+    PKEVENT low;                /* Windows' own low memory signal */
+    HANDLE low_handle;
+    void *stash;                /* free blocks, linked through their first bytes */
+    ULONG stash_n;
     volatile LONG stop;
     ULONG nworkers;
     worker_t workers[MAX_WORKERS];
@@ -56,7 +65,14 @@ DRIVER_INITIALIZE DriverEntry;
 
 void *xr_big_alloc(size_t n) { return ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, n, XR_TAG); }
 void xr_big_free(void *p, size_t n) { UNREFERENCED_PARAMETER(n); ExFreePoolWithTag(p, XR_TAG); }
-void *xr_block_alloc(void) { return ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, XR_BLOCK, XR_TAG); }
+
+/* Only the maintenance thread takes memory from Windows; the write path, which
+ * calls this with a lock held, has to make do with the reserve. */
+void *xr_block_alloc(void)
+{
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL) return NULL;
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, XR_BLOCK, XR_TAG);
+}
 void xr_block_free(void *p) { ExFreePoolWithTag(p, XR_TAG); }
 void xr_panic(const char *why, uint64_t a, uint64_t b) { KeBugCheckEx(0x5852414D /* XRAM */, (ULONG_PTR)why, (ULONG_PTR)a, (ULONG_PTR)b, 0); }
 
@@ -271,6 +287,29 @@ static LONG requeue_waiting(adapter *a)
     return n;
 }
 
+/* Closing a program takes some free memory, and so does everything else Windows
+ * has to do for that. The stash provides it when there is none left. */
+static void stash_release(adapter *a, ULONG n)
+{
+    while (n-- && a->stash) {
+        void *p = a->stash;
+        a->stash = *(void **)p;
+        a->stash_n--;
+        ExFreePoolWithTag(p, XR_TAG);
+    }
+}
+
+static void stash_fill(adapter *a, ULONG n)
+{
+    while (n-- && a->stash_n < STASH_BLOCKS) {
+        void **p = (void **)xr_block_alloc();
+        if (!p) return;
+        *p = a->stash;
+        a->stash = p;
+        a->stash_n++;
+    }
+}
+
 /* Keeps the reserve full, retries writes that found no memory, and compacts
  * when blocks are poorly filled. */
 static KSTART_ROUTINE maint_main;
@@ -279,18 +318,37 @@ static VOID maint_main(PVOID ctx)
     adapter *a = (adapter *)ctx;
     LARGE_INTEGER t;
     int64_t last_nomem = 0;
-    ULONGLONG next = 0, retry = 0;
+    int64_t base = 0;
+    ULONGLONG next = 0, retry = 0, dry = 0;
     t.QuadPart = -10000ll * RETRY_MS;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     while (!a->stop) {
         xr_stats st;
         ULONGLONG now;
+        int64_t gain;
+        int full;
         KeWaitForSingleObject(&a->maint, Executive, KernelMode, FALSE, &t);
-        xr_refill(a->store);
+        if (KeReadStateEvent(a->full)) {
+            stash_release(a, STASH_STEP);
+            full = 0;                   /* leave that memory to Windows */
+        } else {
+            full = xr_refill(a->store);
+            if (full && !KeReadStateEvent(a->low)) stash_fill(a, STASH_STEP);
+        }
         now = KeQueryInterruptTime();
-        if (now >= retry) { requeue_waiting(a); retry = now + RETRY_MS * 10000ull; }
-        if (now < next) continue;
         xr_get_stats(a->store, &st);
+        /* Low memory alone is normal while swapping. It is only hopeless when
+         * the reserve does not grow back and storing pages no longer frees
+         * more memory than it takes, because the data does not compress. */
+        gain = (st.pages_zstd + st.pages_raw + st.pages_fill) * XR_PAGE - (st.mem_bytes - st.reserve_bytes);
+        if (full || st.reserve_bytes > (int64_t)(g_cfg.reserve_mb * MB / 2) || !dry || gain > base + 4 * (int64_t)MB) {
+            dry = now;
+            base = gain;
+        } else if (now - dry > FULL_MS * 10000ull) {
+            KeSetEvent(a->full, 0, FALSE);
+        }
+        if (now >= retry || st.reserve_bytes > (int64_t)MB) { requeue_waiting(a); retry = now + RETRY_MS * 10000ull; }
+        if (now < next) continue;
         if (st.err_nomem != last_nomem ||
             st.mem_bytes - st.reserve_bytes > st.compr_bytes + st.compr_bytes / 4 + 16 * (int64_t)MB) {
             xr_compact(a->store);
@@ -322,6 +380,9 @@ static void adapter_stop(adapter *a)
         ObDereferenceObject(a->maint_thread);
     }
     xr_destroy(a->store);
+    stash_release(a, MAXULONG);
+    if (a->full_handle) ZwClose(a->full_handle);
+    if (a->low_handle) ZwClose(a->low_handle);
     RtlZeroMemory(a, sizeof *a);
 }
 
@@ -353,6 +414,8 @@ static ULONG find_adapter(PVOID ext, PVOID hw, PVOID bus, PVOID lower, PCHAR arg
     adapter *a = (adapter *)ext;
     uint64_t bytes;
     ULONG i;
+    UNICODE_STRING full = RTL_CONSTANT_STRING(XRAM_FULL_EVENT);
+    UNICODE_STRING low = RTL_CONSTANT_STRING(L"\\KernelObjects\\LowMemoryCondition");
     UNREFERENCED_PARAMETER(hw); UNREFERENCED_PARAMETER(bus); UNREFERENCED_PARAMETER(lower); UNREFERENCED_PARAMETER(arg);
 
     *again = FALSE;
@@ -379,6 +442,12 @@ static ULONG find_adapter(PVOID ext, PVOID hw, PVOID bus, PVOID lower, PCHAR arg
     KeInitializeEvent(&a->maint, SynchronizationEvent, FALSE);
     a->pages = bytes / XR_PAGE;
     if (xr_create(&a->store, a->pages, g_cfg.limit_mb * MB, g_cfg.reserve_mb * MB) != XR_OK) { a->store = NULL; return SP_RETURN_ERROR; }
+    a->full = IoCreateNotificationEvent(&full, &a->full_handle);
+    if (!a->full) a->full_handle = NULL;
+    a->low = IoCreateNotificationEvent(&low, &a->low_handle);
+    if (!a->low) a->low_handle = NULL;
+    if (!a->full || !a->low) { adapter_stop(a); return SP_RETURN_ERROR; }
+    KeClearEvent(a->full);
 
     a->nworkers = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
     if (a->nworkers > MAX_WORKERS) a->nworkers = MAX_WORKERS;

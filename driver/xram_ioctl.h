@@ -8,5 +8,7 @@
 #define XRAM_PRODUCT   "Compressed RAM  "   /* 16 characters */
 #define XRAM_SIGNATURE "XRAMCTL1"           /* SRB_IO_CONTROL.Signature */
 #define XRAM_CTL_STATS 1                    /* returns xr_stats */
+/* Notification event, set by the driver while writes find no memory. */
+#define XRAM_FULL_EVENT L"\\KernelObjects\\XramMemoryFull"
 
 #endif
