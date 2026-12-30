@@ -171,7 +171,7 @@ static DWORD WINAPI dict_thread(void *stop)
     a = open_adapter(find_disk());
     if (!d || a == INVALID_HANDLE_VALUE) return 1;
     d->magic = XRAM_DICT_MAGIC;
-    d->bytes = (unsigned)dict_make(d->data, XRAM_DICT_MAX);
+    d->bytes = (unsigned)dict_make(d->data, XRAM_DICT_MAX, NULL, 0, 1, NULL);
     stamp();
     if (!d->bytes) say(L"No dictionary: not enough to learn from.");
     else if (!DeviceIoControl(a, IOCTL_MINIPORT_PROCESS_SERVICE_IRP, d, sizeof *d, d, sizeof *d, &n, NULL)) fail(L"send the dictionary");

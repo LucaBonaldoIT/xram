@@ -123,7 +123,7 @@ removes it after another restart. Use either this or the driver, not both.
 | `swappiness` | off, normal, high, max | off | move memory out early; `max` makes programs very slow |
 | `message` | off, on | on | say so when a program was closed |
 | `protect` | as `"winword.exe;excel.exe"`, none | none | programs never to close |
-| `only` | off, on | off | use only xram: no other pagefile, no compression by Windows |
+| `only` | off, on | off | use only xram: no other pagefile |
 | `profile` | gentle, balanced, aggressive | | sets several of these |
 
 They hold after a restart of Windows, `swappiness` at once. Uninstalling undoes `only`.

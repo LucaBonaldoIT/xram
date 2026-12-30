@@ -91,16 +91,47 @@ static __declspec(thread) int t_may_allocate;
 
 static void die(const wchar_t *what) { exit(fail(what)); }
 
+/* Page frame numbers of what xr_big_alloc gave out: needed to give it back. */
+typedef struct big { struct big *next; void *p; ULONG_PTR pages, frame[1]; } big;
+static big *g_big;
+static SRWLOCK g_big_lock = SRWLOCK_INIT;
+
 void *xr_big_alloc(size_t n)
 {
-    ULONG_PTR pages = (n + XR_PAGE - 1) / XR_PAGE, got = pages, *f = (ULONG_PTR *)malloc(pages * sizeof *f);
+    ULONG_PTR pages = (n + XR_PAGE - 1) / XR_PAGE, got = pages;
+    big *b = (big *)malloc(sizeof *b + pages * sizeof *b->frame);
     void *p = VirtualAlloc(NULL, pages * XR_PAGE, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE);
-    if (!f || !p || !AllocateUserPhysicalPages(GetCurrentProcess(), &got, f) || got != pages || !MapUserPhysicalPages(p, pages, f)) return NULL;
-    free(f);
+    if (!b || !p) goto fail;
+    if (!AllocateUserPhysicalPages(GetCurrentProcess(), &got, b->frame)) goto fail;
+    if (got != pages || !MapUserPhysicalPages(p, pages, b->frame)) { FreeUserPhysicalPages(GetCurrentProcess(), &got, b->frame); goto fail; }
     memset(p, 0, pages * XR_PAGE);
+    b->p = p;
+    b->pages = pages;
+    AcquireSRWLockExclusive(&g_big_lock);
+    b->next = g_big;
+    g_big = b;
+    ReleaseSRWLockExclusive(&g_big_lock);
     return p;
+fail:
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+    free(b);
+    return NULL;
 }
-void xr_big_free(void *p, size_t n) { (void)n; VirtualFree(p, 0, MEM_RELEASE); }    /* only at exit */
+void xr_big_free(void *p, size_t n)
+{
+    big **at, *b;
+    (void)n;
+    AcquireSRWLockExclusive(&g_big_lock);
+    for (at = &g_big; *at && (*at)->p != p; at = &(*at)->next) {}
+    b = *at;
+    if (b) *at = b->next;
+    ReleaseSRWLockExclusive(&g_big_lock);
+    if (!b) return;
+    MapUserPhysicalPages(p, b->pages, NULL);
+    FreeUserPhysicalPages(GetCurrentProcess(), &b->pages, b->frame);
+    VirtualFree(p, 0, MEM_RELEASE);
+    free(b);
+}
 
 /* As in the driver, only the maintenance thread takes memory from Windows. */
 /* Windows promises programs no more memory than RAM and pagefile together, and
@@ -252,6 +283,7 @@ typedef struct {
     volatile LONG op;
     uint32_t scan;
     uint64_t dropped;
+    volatile LONG64 saved;              /* bytes, by compressing again */
     uint32_t dict_bytes, dict_result;
     uint8_t dict[XRAM_DICT_MAX];
     volatile LONG check;            /* CHECK_ below: were these released pages in use? */
@@ -1221,6 +1253,85 @@ static DWORD WINAPI swapper(void *arg)
     }
 }
 
+/* ---- the dictionary: learned anew when memory looks different -------------- */
+
+static double cpu_busy(void)            /* since the last call, in % */
+{
+    static ULONGLONG idle0, all0;
+    FILETIME i, k, u;
+    ULONGLONG idle, all;
+    double r;
+    GetSystemTimes(&i, &k, &u);
+    idle = (ULONGLONG)i.dwHighDateTime << 32 | i.dwLowDateTime;
+    all = ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);
+    r = all > all0 ? 100.0 - 100.0 * (idle - idle0) / (all - all0) : 0;
+    idle0 = idle; all0 = all;
+    return r;
+}
+
+#define LOOK_PAGES 32768                    /* pages: judge by 128 MB of new data */
+#define GAP_MS 60000                    /* least time between two attempts; doubles while they bring nothing */
+#define GAP_MOST (30 * 60000)
+#define WORTH 0.03                      /* a new dictionary has to save this much more */
+
+/* Called every 2 seconds. Learning takes a second or two of one processor. */
+static void learn(ULONGLONG begun)
+{
+    static BYTE fresh[XRAM_DICT_MAX], now_dict[XRAM_DICT_MAX];
+    static size_t now_bytes;
+    static int64_t pages0, bytes0, out0;
+    static double best;                 /* bytes per page, in the best window with this dictionary */
+    static ULONGLONG last, gap = GAP_MS, since;
+    static const char *why;
+    xr_stats s = g_shared->stats;
+    ULONGLONG now = GetTickCount64();
+    MEMORYSTATUSEX m = { sizeof m };
+    int64_t out = s.pages_zstd + s.pages_raw;
+    double gain = 0, busy = cpu_busy();
+    size_t n;
+    if (!now_bytes) {                   /* the first: once something is swapped out, or after 45 s */
+        if (!why && (s.new_pages >= LOOK_PAGES / 2 || now - begun > 45000)) why = "first";
+    } else if (s.new_pages - pages0 >= LOOK_PAGES) {
+        double size = (double)(s.new_bytes - bytes0) / (s.new_pages - pages0);
+        pages0 = s.new_pages; bytes0 = s.new_bytes;
+        if (!best || size < best) best = size;
+        if (!why && size > best * 1.08) why = "new data compresses worse";
+        if (!why && out > 2 * out0 + LOOK_PAGES) why = "much more memory is swapped out";
+    }
+    if (!why) { since = 0; return; }
+    if (last && now - last < gap) return;
+    if (!since) since = now;
+    /* Not while the PC is busy or short of memory, but not never either. */
+    GlobalMemoryStatusEx(&m);
+    if (m.ullAvailPageFile < (512 << 20) || WaitForSingleObject(g_full, 0) == WAIT_OBJECT_0) return;
+    if (now_bytes && now - since < 60000 && (busy > 70 || m.ullAvailPhys < m.ullTotalPhys / 20)) return;
+    n = dict_make(fresh, sizeof fresh, now_bytes ? now_dict : NULL, now_bytes, g_set[S_LEVEL], &gain);
+    last = GetTickCount64();
+    since = 0;
+    stamp();
+    if (!n) say(L"No dictionary: not enough to learn from.");
+    else if (now_bytes && gain < WORTH) say(L"Dictionary kept: a new one would save %.1f%% (reason to try: %hs).", gain * 100, why);
+    else {
+        memcpy(g_shared->dict, fresh, n);
+        g_shared->dict_bytes = (uint32_t)n;
+        if (ask_engine(OP_DICT) && g_shared->dict_result == XR_OK) {
+            say(L"New dictionary of %zu KB (%hs): pages get %.1f%% smaller than %s. Learned in %llu ms.", n >> 10, why, gain * 100, now_bytes ? L"with the last one" : L"without", last - now);
+            memcpy(now_dict, fresh, n);
+            now_bytes = n;
+            gap = GAP_MS;
+            goto done;
+        }
+        say(L"The new dictionary was refused (%u).", g_shared->dict_result);
+    }
+    gap = min(gap * 2, GAP_MOST);
+done:
+    why = NULL;
+    best = 0;
+    out0 = out;
+    pages0 = g_shared->stats.new_pages;
+    bytes0 = g_shared->stats.new_bytes;
+}
+
 static DWORD WINAPI reclaimer(void *arg)
 {
     wchar_t vol[MAX_PATH], file[MAX_PATH];
@@ -1228,7 +1339,7 @@ static DWORD WINAPI reclaimer(void *arg)
     BYTE *buf = (BYTE *)VirtualAlloc(NULL, LAYOUT_BUF, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     uint64_t start;
     DWORD wait = 2000;
-    int disk = find_disk(), fails = 0, gone = 0, taught = 0;
+    int disk = find_disk(), fails = 0, gone = 0;
     ULONGLONG begun = GetTickCount64();
     DWORD often = setting(L"TestDumpMs"), anyway = setting(L"TestDumpAnyway");  /* for tests only */
     (void)arg;
@@ -1244,13 +1355,7 @@ static DWORD WINAPI reclaimer(void *arg)
         xr_stats s;
         uint64_t used, kept, back;
         if (WaitForSingleObject(g_check, wait) == WAIT_OBJECT_0) { answer_check(v, start, buf, file); continue; }
-        if (g_set[S_DICT] && !taught && GetTickCount64() - begun > 45000) {
-            taught = 1;
-            g_shared->dict_bytes = (uint32_t)dict_make(g_shared->dict, XRAM_DICT_MAX);
-            stamp();
-            if (!g_shared->dict_bytes || !ask_engine(OP_DICT)) say(L"No dictionary: not enough to learn from.");
-            else say(g_shared->dict_result == XR_OK ? L"Compressing with a dictionary of %u KB from now on." : L"The dictionary of %u KB was refused (%u).", g_shared->dict_bytes >> 10, g_shared->dict_result);
-        }
+        if (g_set[S_DICT]) learn(begun);
         if (often) {
             GlobalMemoryStatusEx(&m);
             if (anyway || m.ullAvailPhys >= dump_needs(m.ullTotalPhys)) release_freed(v, start, buf, file, 1);
@@ -1482,7 +1587,10 @@ static DWORD WINAPI rehearse(void *arg)
     if (bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 4) || getsockname(l, (struct sockaddr *)&a, &len)) l = INVALID_SOCKET;
     for (i = 0;; i++) {
         size_t k;
+        MEMORYSTATUSEX m = { sizeof m };
         Sleep(25);
+        /* With enough RAM free, Windows pages nothing out: once a second will do. */
+        if (i % 40 && GlobalMemoryStatusEx(&m) && m.ullAvailPhys > m.ullTotalPhys / 4) continue;
         for (k = 0; t && k < ARRAYSIZE(what); k++) GetTokenInformation(t, what[k], buf, sizeof buf, &n);
         if (t) GetKernelObjectSecurity(t, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, buf, sizeof buf, &n);
         if (p) GetKernelObjectSecurity(p, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, buf, sizeof buf, &n);
@@ -1581,6 +1689,45 @@ static void engine_threads(DWORD workers)
     if (!CreateThread(NULL, 0, maintenance, NULL, 0, NULL) || !CreateThread(NULL, 0, listener, NULL, 0, NULL) || !CreateThread(NULL, 0, spares, NULL, 0, NULL) || !CreateThread(NULL, 0, keep_warm, NULL, 0, NULL)) die(L"start threads");
 }
 
+/* Compresses again, and harder, what was not read for a while, whenever the PC
+ * has nothing better to do. Also frees old dictionaries by moving their last
+ * pages to the current one. In short portions: this process has a high priority. */
+#define STRONG 9
+#define LOOK_MS 60000                   /* unused for at least this long */
+static SRWLOCK g_dicts = SRWLOCK_INIT;
+static DWORD WINAPI improve(void *arg)
+{
+    xr_worker *w = xr_worker_create(STRONG);
+    uint64_t p = 0;
+    int old = -1, left, i;
+    ULONGLONG begun = GetTickCount64();
+    (void)arg;
+    if (!w) return 1;
+    xr_worker_strong(w);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+    for (;;) {
+        xr_stats s = g_shared->stats;
+        int calm = cpu_busy() < 60 && s.reserve_bytes > RESERVE / 2 && WaitForSingleObject(g_full, 0) != WAIT_OBJECT_0;
+        if (!calm) { Sleep(500); continue; }
+        for (i = 0; i < 10; i++, Sleep(20)) {       /* about 200 ms per look at the PC */
+            ULONGLONG t = GetTickCount64();
+            int k;
+            for (k = 0; k < 4096 && p < g.pages && GetTickCount64() - t < 8; k++) {
+                int saved = xr_recompress(g.store, w, p++, old);
+                if (saved > 0) InterlockedAdd64(&g_shared->saved, saved);
+            }
+            if (p < g.pages) continue;
+            AcquireSRWLockExclusive(&g_dicts);
+            left = xr_dicts(g.store);
+            old = old < 0 && left > XR_DICTS / 2 ? xr_oldest_dict(g.store) : -1;    /* in turn */
+            ReleaseSRWLockExclusive(&g_dicts);
+            p = 0;
+            while (old < 0 && GetTickCount64() - begun < LOOK_MS) Sleep(1000);
+            if (old < 0) begun = GetTickCount64();
+        }
+    }
+}
+
 static int engine(void)
 {
     DWORD cut = setting(L"TestCutSeconds");
@@ -1600,6 +1747,7 @@ static int engine(void)
     if (!SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS)) die(L"set priority");
     engine_threads(si.dwNumberOfProcessors);
     CreateThread(NULL, 0, rehearse, NULL, 0, NULL);
+    if (!setting(L"TestNoImprove")) CreateThread(NULL, 256 << 10, improve, NULL, 0, NULL);
     if (cut) CreateThread(NULL, 0, cut_often, (void *)(ULONG_PTR)cut, 0, NULL);
     VirtualLock(g_shared, sizeof *g_shared + (size_t)(g.pages / 8));
     lock_everything();
@@ -1613,7 +1761,11 @@ static int engine(void)
             g_shared->dropped = n;
             SetEvent(g_maint);
         }
-        if (g_shared->op == OP_DICT) g_shared->dict_result = xr_set_dict(g.store, g_set[S_LEVEL], 0, g_shared->dict, g_shared->dict_bytes);
+        if (g_shared->op == OP_DICT) {
+            AcquireSRWLockExclusive(&g_dicts);
+            g_shared->dict_result = xr_set_dict(g.store, g_set[S_LEVEL], STRONG, g_shared->dict, g_shared->dict_bytes);
+            ReleaseSRWLockExclusive(&g_dicts);
+        }
         g_shared->op = 0;
         SetEvent(g_done);
     }
@@ -1762,6 +1914,7 @@ static void WINAPI svc_main(DWORD argc, wchar_t **argv)
     svc_state(SERVICE_STOPPED, failed ? 1 : 0);
 }
 
+static int windows_compression(int allowed);
 static int install(DWORD percent, DWORD size_mb)
 {
     wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH + 16], cmd[MAX_PATH + 32];
@@ -1790,6 +1943,7 @@ static int install(DWORD percent, DWORD size_mb)
      * Windows never started xramd. */
     if (!svc && ((svc = OpenServiceW(scm, SVC_NAME, SERVICE_CHANGE_CONFIG)) == NULL ||
         !ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, L"RpcSs\0", NULL, NULL, NULL))) return fail(L"change service");
+    if (!windows_compression(0)) say(L"Windows' own memory compression could not be turned off. Data will hardly shrink. As administrator, run: Disable-MMAgent -MemoryCompression");
     say(L"Installed. Restart Windows to start it.");
     return 0;
 }
@@ -1817,6 +1971,26 @@ static int powershell(const wchar_t *command)
     return (int)code;
 }
 
+/* Windows compresses memory itself before it swaps it out. xram would then get
+ * data that hardly shrinks any more: 1.3 times instead of 4. So that is turned
+ * off as long as xram is installed. */
+static int windows_compression(int allowed)
+{
+    if (!allowed) {
+        if (!setting(L"CompressionOff")) {
+            /* "only" of version alpha.2 noted it already */
+            if (!setting(L"Only") && !store_dword(L"CompressionBefore", powershell(L"exit [int](Get-MMAgent -ErrorAction Stop).MemoryCompression") == 1)) return 0;
+            if (!store_dword(L"CompressionOff", 1)) return 0;
+        }
+        /* It can report an error and work all the same */
+        powershell(L"Disable-MMAgent -MemoryCompression");
+        return powershell(L"exit [int](Get-MMAgent -ErrorAction Stop).MemoryCompression") == 0;
+    }
+    if (!setting(L"CompressionOff")) return 1;
+    if (setting(L"CompressionBefore")) powershell(L"Enable-MMAgent -MemoryCompression");
+    return store_dword(L"CompressionOff", 0);
+}
+
 /* What Windows used before is kept, for turning this off and for uninstalling. */
 static int only_xram(int on)
 {
@@ -1824,19 +1998,17 @@ static int only_xram(int on)
     DWORD n = sizeof files, type = 0, was = setting(L"Only");
     if (on && !service_enabled(SVC_NAME)) { printf("Install xramd first.\n"); return 0; }
     if (on) {
+        if (!windows_compression(0)) printf("Windows' own memory compression could not be turned off.\n");
         if (!was) {
-            int c = powershell(L"exit [int](Get-MMAgent -ErrorAction Stop).MemoryCompression");
             if (RegGetValueW(HKEY_LOCAL_MACHINE, MEMORY_KEY, L"PagingFiles", RRF_RT_REG_MULTI_SZ, &type, files, &n) ||
                 RegSetKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"PagingFilesBefore", REG_MULTI_SZ, files, n) ||
-                !store_dword(L"CompressionBefore", c == 1) || !store_dword(L"Only", 1)) return 0;
+                !store_dword(L"Only", 1)) return 0;
         }
-        if (powershell(L"Disable-MMAgent -MemoryCompression -ErrorAction Stop")) printf("Windows' own memory compression could not be turned off.\n");
         return RegSetKeyValueW(HKEY_LOCAL_MACHINE, MEMORY_KEY, L"PagingFiles", REG_MULTI_SZ, L"\0", 4) == 0;
     }
     if (!was) return 1;
     if (RegGetValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"PagingFilesBefore", RRF_RT_REG_MULTI_SZ, &type, files, &n) ||
         RegSetKeyValueW(HKEY_LOCAL_MACHINE, MEMORY_KEY, L"PagingFiles", REG_MULTI_SZ, files, n)) return 0;
-    if (setting(L"CompressionBefore") && powershell(L"Enable-MMAgent -MemoryCompression -ErrorAction Stop")) printf("Windows' own memory compression could not be turned on again.\n");
     return store_dword(L"Only", 0);
 }
 
@@ -1888,7 +2060,7 @@ static int show_settings(void)
         if (c) { for (k = 0; k < g_set[i]; k++) c += strcspn(c, "|") + 1; printf("%-14.*s", (int)strcspn(c, "|"), c); printf("%s (%s)\n", g_setting[i].help, g_setting[i].choices); }
         else printf("%-14d%s (%d to %d)\n", g_set[i], g_setting[i].help, g_setting[i].min, g_setting[i].max);
     }
-    printf("only        %-14suse only xram: no other pagefile, no compression by Windows (off|on)\n", setting(L"Only") ? "on" : "off");
+    printf("only        %-14suse only xram: no other pagefile (off|on)\n", setting(L"Only") ? "on" : "off");
     printf("protect     %-14ls programs never to close, as \"winword.exe;excel.exe\", or none\n", g_protect[0] ? g_protect : L"none");
     printf("\nChange one:   xramd set <name> <value>\nSeveral:      xramd set profile gentle|balanced|aggressive\nThey hold from the next start of Windows on.\n");
     return 0;
@@ -1936,7 +2108,7 @@ static int uninstall(void)
     SERVICE_STATUS st = { 0 };
     if (!svc) return fail(L"open the service (is it installed? run as administrator)");
     QueryServiceStatus(svc, &st);
-    if (!only_xram(0)) return fail(L"turn Windows' own pagefile on again");
+    if (!windows_compression(1) || !only_xram(0)) return fail(L"turn Windows' own pagefile and compression on again");
     if (!DeleteService(svc)) return fail(L"remove the service");
     restore_windows_options();
     say(st.dwCurrentState == SERVICE_STOPPED ? L"Removed." : L"Swap is in use. Restart Windows to finish removing xram.");
