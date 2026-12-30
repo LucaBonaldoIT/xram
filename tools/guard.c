@@ -44,7 +44,7 @@ static int spared(const UNICODE_STRING *n)
     static const wchar_t *const names[] = {
         L"svchost.exe", L"csrss.exe", L"smss.exe", L"wininit.exe", L"winlogon.exe", L"services.exe", L"lsass.exe",
         L"lsaiso.exe", L"dwm.exe", L"explorer.exe", L"fontdrvhost.exe", L"sihost.exe", L"MsMpEng.exe", L"LogonUI.exe",
-        L"Registry", L"Memory Compression", L"Secure System", L"System", L"vmmem", L"vmms.exe" };
+        L"Registry", L"Memory Compression", L"Secure System", L"System", L"vmmem", L"vmms.exe", L"xramd.exe", L"xramctl.exe" };
     size_t i, len = n->Length / 2;
     if (!n->Buffer || !len) return 1;
     for (i = 0; i < ARRAYSIZE(names); i++)
@@ -177,7 +177,7 @@ void guard_run(void)
             say(L"Memory is full, and no program could be closed (error %lu).", error);
             continue;
         }
-        WaitForSingleObject(v.h, 15000);    /* its memory is free once it is gone */
+        WaitForSingleObject(v.h, 45000);    /* its memory is free once it is gone; closing another meanwhile would not help */
         gone = GetTickCount64() - start;
         CloseHandle(v.h);
         /* Give waiting writes time to finish before looking again. */

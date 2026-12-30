@@ -29,6 +29,7 @@
 #define ISDSC_API __stdcall
 #include <iscsidsc.h>
 #include <stdlib.h>
+#include <io.h>
 
 #define IQN "iqn.2026-01.io.github.lucabonaldoit:xram"
 #define IQN_W L"iqn.2026-01.io.github.lucabonaldoit:xram"
@@ -38,7 +39,11 @@
 #define XFER (1u << 20)             /* largest request */
 #define SEG (256u << 10)            /* largest data segment, and burst */
 #define MAX_UNMAP_BLOCKS 65536u
-#define NOMEM_MS 30000
+/* A write that finds no memory waits for some, but only few may, and not for
+ * long: they take the places of reads, which need no memory, and without which
+ * no program can close. Windows keeps the data of a failed write, and retries. */
+#define NOMEM_MS 2000
+#define NOMEM_WAITING 2
 
 /* ---- memory that cannot be paged out ------------------------------------ */
 
@@ -66,8 +71,8 @@ void xr_big_free(void *p, size_t n) { (void)n; VirtualFree(p, 0, MEM_RELEASE); }
 /* Windows promises programs no more memory than RAM and pagefile together, and
  * memory held here counts as well. If it takes the last of that, Windows' own
  * network code gets none, and then loses requests. */
-#define LEAVE_COMMIT (384u << 20)
-#define LEAVE_COMMIT_CLOSING (128u << 20)   /* while a program is being closed: that takes some writes */
+#define LEAVE_COMMIT (512u << 20)
+#define LEAVE_COMMIT_CLOSING (96u << 20)    /* while a program is being closed: that takes some writes */
 static volatile LONG g_closing;
 static int commit_left(void)
 {
@@ -155,7 +160,7 @@ static CONDITION_VARIABLE g_cv, g_free_cv;
 static HANDLE g_maint, g_full, g_low, g_stop;
 static SOCKET g_s = INVALID_SOCKET;
 static uint32_t g_stat_sn, g_exp_cmd;
-static volatile LONG g_inflight, g_generation;
+static volatile LONG g_inflight, g_generation, g_waiting;
 static uint32_t g_peer_seg = 8192;
 
 /* Memory shared by the two processes. The manager sets op and signals request;
@@ -268,6 +273,7 @@ static void finish(slot *c)
     uint8_t h[48];
     uint32_t off = 0, sn = 0, moved = (c->bhs[1] & 0x40) ? c->reply : c->got;
     uint8_t residual = moved < c->edtl ? 2 : 0;
+    if (c->since) { c->since = 0; InterlockedDecrement(&g_waiting); }
     EnterCriticalSection(&g_send);
     InterlockedDecrement(&g_inflight);
     if (c->session != g_generation) goto out;       /* that connection is gone */
@@ -372,8 +378,11 @@ static int read_write(slot *c, xr_worker *w, uint64_t lba, uint32_t n, int write
         }
         if (r == XR_NOMEM) {
             ULONGLONG now = GetTickCount64();
-            if (!c->since) c->since = now;
-            if (now - c->since < NOMEM_MS) { c->done = i; return 0; }
+            if (!c->since) {
+                if (InterlockedIncrement(&g_waiting) <= NOMEM_WAITING) c->since = now;
+                else InterlockedDecrement(&g_waiting);
+            }
+            if (c->since && now - c->since < NOMEM_MS) { c->done = i; return 0; }
         }
         if (r != XR_OK) { if (write) fail_cmd(c, 4, 0x44, 0); else fail_cmd(c, 3, 0x11, 0); return 1; }
     }
@@ -859,13 +868,39 @@ static DWORD WINAPI reclaimer(void *arg)
  * again when it times out: after a minute, unless told otherwise. Dropping the
  * connection instead is no way out, as connecting again needs paged-out data.
  * Takes effect when Windows starts. */
-#define IO_TIMEOUT 6
-static void set_windows_options(void)
-{
-    DWORD t = IO_TIMEOUT, on = 1;
-    RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\iScsiPrt\\Parameters", L"IoTimeoutValue", REG_DWORD, &t, sizeof t);
+static const struct { const wchar_t *key, *name; DWORD value; } g_options[] = {
+    { L"SYSTEM\\CurrentControlSet\\Services\\iScsiPrt\\Parameters", L"IoTimeoutValue", 6 },
     /* Keeps the code of Windows' drivers, network included, in RAM. */
-    RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"DisablePagingExecutive", REG_DWORD, &on, sizeof on);
+    { L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"DisablePagingExecutive", 1 },
+};
+#define SETTINGS L"SOFTWARE\\xram"
+#define NOT_SET 0xFFFFFFFFu         /* there was no such value before */
+
+/* What was there before is kept for uninstalling. */
+static int set_windows_options(void)
+{
+    int i;
+    for (i = 0; i < ARRAYSIZE(g_options); i++) {
+        DWORD old = NOT_SET, had, n = sizeof old;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, g_options[i].key, g_options[i].name, RRF_RT_REG_DWORD, NULL, &old, &n)) old = NOT_SET;
+        n = sizeof had;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, SETTINGS, g_options[i].name, RRF_RT_REG_DWORD, NULL, &had, &n) &&
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, g_options[i].name, REG_DWORD, &old, sizeof old)) return 0;
+        if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, g_options[i].key, g_options[i].name, REG_DWORD, &g_options[i].value, sizeof(DWORD))) return 0;
+    }
+    return 1;
+}
+
+static void restore_windows_options(void)
+{
+    int i;
+    for (i = 0; i < ARRAYSIZE(g_options); i++) {
+        DWORD old, n = sizeof old;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, SETTINGS, g_options[i].name, RRF_RT_REG_DWORD, NULL, &old, &n)) continue;
+        if (old == NOT_SET) RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, g_options[i].key, g_options[i].name);
+        else RegSetKeyValueW(HKEY_LOCAL_MACHINE, g_options[i].key, g_options[i].name, REG_DWORD, &old, sizeof old);
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, g_options[i].name);
+    }
 }
 
 /* Tell Windows' iSCSI driver to use this program as a disk. */
@@ -1053,6 +1088,7 @@ static int engine(void)
 
 /* ---- the manager process -------------------------------------------------- */
 
+#define SECTION L"Global\\xramd"    /* named, so that "xramd status" can read it */
 static HANDLE start_engine(uint64_t mb)
 {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
@@ -1060,7 +1096,8 @@ static HANDLE start_engine(uint64_t mb)
     PROCESS_INFORMATION pi;
     size_t bytes = sizeof(shared) + (size_t)(g.pages / 8);
     wchar_t exe[MAX_PATH], cmd[2 * MAX_PATH];
-    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, (DWORD)bytes, NULL), wait[2];
+    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, (DWORD)bytes, SECTION), wait[2];
+    if (map && GetLastError() == ERROR_ALREADY_EXISTS) { SetLastError(ERROR_SERVICE_ALREADY_RUNNING); return NULL; }
     g_request = CreateEventW(&sa, FALSE, FALSE, NULL);
     g_done = CreateEventW(&sa, FALSE, FALSE, NULL);
     g_check = CreateEventW(&sa, FALSE, FALSE, NULL);
@@ -1068,8 +1105,8 @@ static HANDLE start_engine(uint64_t mb)
     g_shared = map ? (shared *)MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0) : NULL;
     if (!g_shared) return NULL;
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdOutput = g_log ? (HANDLE)_get_osfhandle(_fileno(g_log)) : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = g_log ? si.hStdOutput : GetStdHandle(STD_ERROR_HANDLE);
     SetHandleInformation(si.hStdOutput, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     SetHandleInformation(si.hStdError, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     GetModuleFileNameW(NULL, exe, MAX_PATH);
@@ -1083,16 +1120,147 @@ static HANDLE start_engine(uint64_t mb)
 
 static HANDLE handle_arg(const char *a) { return (HANDLE)(ULONG_PTR)strtoull(a, NULL, 10); }
 
+/* Returns only on failure: Windows cannot let go of a pagefile, so once it is
+ * on, this runs until Windows shuts down. */
+static int manager(uint64_t mb, int swap, void (*started)(void))
+{
+    g.pages = mb << 8;
+    stamp();
+    if (!enable_privilege(L"SeLockMemoryPrivilege") || !enable_privilege(L"SeIncreaseBasePriorityPrivilege")) return fail(L"privileges (run as SYSTEM)");
+    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!start_engine(mb)) return fail(L"start the engine");
+    if (!g_log && !CreateThread(NULL, 0, reporter, NULL, 0, NULL)) return fail(L"start threads");
+    if (!set_windows_options()) return fail(L"save settings");
+    if (connect_disk()) return 1;
+    say(L"Connected: %llu MB of compressed memory.", mb);
+    if (!swap) { WaitForSingleObject(g_stop, INFINITE); return 0; }
+    if (!guard_init(g_stop, g_full, 64 << 20)) return fail(L"start the out-of-memory guard");
+    if (swap_on()) return 1;
+    lock_everything();
+    if (!CreateThread(NULL, 0, reclaimer, NULL, 0, NULL)) return fail(L"start threads");
+    say(L"ready");
+    if (started) started();
+    guard_run();
+    return 0;
+}
+
+/* ---- the service ---------------------------------------------------------- */
+
+#define SVC_NAME L"xramd"
+static SERVICE_STATUS_HANDLE g_ssh;
+
+static void svc_state(DWORD state, DWORD code)
+{
+    /* It cannot be stopped: the pagefile would be gone, and Windows with it. */
+    SERVICE_STATUS st = { SERVICE_WIN32_OWN_PROCESS, state, 0, code ? ERROR_SERVICE_SPECIFIC_ERROR : 0, code, 0, state == SERVICE_START_PENDING ? 120000u : 0 };
+    SetServiceStatus(g_ssh, &st);
+}
+static void svc_running(void) { svc_state(SERVICE_RUNNING, 0); }
+static DWORD WINAPI svc_ctrl(DWORD c, DWORD t, void *d, void *x)
+{
+    (void)t; (void)d; (void)x;
+    return c == SERVICE_CONTROL_INTERROGATE ? NO_ERROR : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+static DWORD setting(const wchar_t *name)
+{
+    DWORD v = 0, n = sizeof v;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, SETTINGS, name, RRF_RT_REG_DWORD, NULL, &v, &n) ? 0 : v;
+}
+
+static void WINAPI svc_main(DWORD argc, wchar_t **argv)
+{
+    MEMORYSTATUSEX m = { sizeof m };
+    wchar_t p[MAX_PATH + 16];
+    uint64_t mb = setting(L"SizeMB");
+    (void)argc; (void)argv;
+    g_ssh = RegisterServiceCtrlHandlerExW(SVC_NAME, svc_ctrl, NULL);
+    svc_state(SERVICE_START_PENDING, 0);
+    GetModuleFileNameW(NULL, p, MAX_PATH);
+    wcscpy(wcsrchr(p, L'\\') + 1, L"xramd.log");
+    g_log = _wfopen(p, L"a");
+    GlobalMemoryStatusEx(&m);
+    if (!mb) mb = (m.ullTotalPhys >> 20) * (setting(L"SizePercent") ? setting(L"SizePercent") : 100) / 100;
+    svc_state(SERVICE_STOPPED, manager(max(mb, 64), 1, svc_running) ? 1 : 0);
+}
+
+static int install(DWORD percent, DWORD size_mb)
+{
+    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH + 16], cmd[MAX_PATH + 32];
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE), svc;
+    if (!scm) return fail(L"service manager (run as administrator)");
+    if ((svc = OpenServiceW(scm, L"xramswap", SERVICE_QUERY_STATUS)) != NULL) { say(L"error: xram is installed with its driver; remove that first: xramctl uninstall"); return 1; }
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    ExpandEnvironmentStringsW(L"%ProgramFiles%\\xram", dir, MAX_PATH);
+    CreateDirectoryW(dir, NULL);
+    swprintf(exe, ARRAYSIZE(exe), L"%s\\xramd.exe", dir);
+    if (_wcsicmp(self, exe)) {
+        /* A running program cannot be overwritten, but it can be renamed. */
+        wchar_t old[MAX_PATH + 24];
+        swprintf(old, ARRAYSIZE(old), L"%s.old", exe);
+        DeleteFileW(old);
+        MoveFileExW(exe, old, MOVEFILE_REPLACE_EXISTING);
+        if (!CopyFileW(self, exe, FALSE)) return fail(L"copy xramd.exe");
+    }
+    if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"SizePercent", REG_DWORD, &percent, sizeof percent) ||
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"SizeMB", REG_DWORD, &size_mb, sizeof size_mb) || !set_windows_options()) return fail(L"save settings");
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" service", exe);
+    svc = CreateServiceW(scm, SVC_NAME, L"xram swap (without driver)", SERVICE_START, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, cmd,
+                         NULL, NULL, L"MSiSCSI\0", NULL, NULL);
+    if (!svc && GetLastError() != ERROR_SERVICE_EXISTS) return fail(L"create service");
+    say(L"Installed. Restart Windows to start it.");
+    return 0;
+}
+
+static int uninstall(void)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc = scm ? OpenServiceW(scm, SVC_NAME, DELETE | SERVICE_QUERY_STATUS) : NULL;
+    SERVICE_STATUS st = { 0 };
+    if (!svc) return fail(L"open the service (is it installed? run as administrator)");
+    QueryServiceStatus(svc, &st);
+    if (!DeleteService(svc)) return fail(L"remove the service");
+    restore_windows_options();
+    say(st.dwCurrentState == SERVICE_STOPPED ? L"Removed." : L"Swap is in use. Restart Windows to finish removing xram.");
+    return 0;
+}
+
+static int status(void)
+{
+    HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, SECTION);
+    g_shared = m ? (shared *)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (!g_shared) { if (GetLastError() == ERROR_FILE_NOT_FOUND) { say(L"xramd is not running."); return 1; } return fail(L"status (run as administrator)"); }
+    print_status();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int is_engine = argc == 8 && !strcmp(argv[1], "engine");
     uint64_t mb = argc > 1 ? strtoull(argv[is_engine ? 2 : 1], NULL, 10) : 0;
     static char out[1 << 16];
     setvbuf(stdout, out, _IOFBF, sizeof out);
-    if (mb < 64) { printf("usage: xramd <disk size in MB> [no-swap]\n"); return 2; }
+    if (argc == 2 && !strcmp(argv[1], "service")) {
+        SERVICE_TABLE_ENTRYW t[] = { { SVC_NAME, svc_main }, { NULL, NULL } };
+        return StartServiceCtrlDispatcherW(t) ? 0 : fail(L"service");
+    }
+    if (argc == 2 && !strcmp(argv[1], "status")) return status();
+    if (argc == 2 && !strcmp(argv[1], "uninstall")) return uninstall();
+    if (argc == 2 && !strcmp(argv[1], "install")) return install(100, 0);
+    if (argc == 4 && !strcmp(argv[1], "install") && !strcmp(argv[2], "--size")) {
+        char *end;
+        unsigned long v = strtoul(argv[3], &end, 10);
+        if (!strcmp(end, "%") && v >= 1 && v <= 400) return install(v, 0);
+        if (!_stricmp(end, "MB") && v >= 64 && v <= 1024 * 1024) return install(100, v);
+        mb = 0;
+    }
+    if (mb < 64) {
+        printf("usage: xramd install [--size 100%% | --size 8192MB]\n       xramd status\n       xramd uninstall\n"
+               "       xramd <size in MB> [no-swap]    run now, without installing (as SYSTEM)\n");
+        return 2;
+    }
     g.pages = mb << 8;
-    if (!enable_privilege(L"SeLockMemoryPrivilege") || !enable_privilege(L"SeIncreaseBasePriorityPrivilege")) die(L"privileges (run as SYSTEM)");
     if (is_engine) {
+        if (!enable_privilege(L"SeLockMemoryPrivilege") || !enable_privilege(L"SeIncreaseBasePriorityPrivilege")) die(L"privileges (run as SYSTEM)");
         g_shared = (shared *)MapViewOfFile(handle_arg(argv[3]), FILE_MAP_WRITE, 0, 0, 0);
         g_request = handle_arg(argv[4]);
         g_done = handle_arg(argv[5]);
@@ -1101,19 +1269,5 @@ int main(int argc, char **argv)
         if (!g_shared) die(L"open shared memory");
         return engine();
     }
-    stamp();
-    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!start_engine(mb)) die(L"start the engine");
-    if (!CreateThread(NULL, 0, reporter, NULL, 0, NULL)) die(L"start threads");
-    set_windows_options();
-    if (connect_disk()) return 1;
-    say(L"Connected: %llu MB of compressed memory.", mb);
-    if (argc > 2) { WaitForSingleObject(g_stop, INFINITE); return 0; }
-    if (!guard_init(g_stop, g_full, 64 << 20)) die(L"start the out-of-memory guard");
-    if (swap_on()) return 1;
-    lock_everything();
-    if (!CreateThread(NULL, 0, reclaimer, NULL, 0, NULL)) die(L"start threads");
-    say(L"ready");
-    guard_run();
-    return 0;
+    return manager(mb, argc == 2, NULL);
 }
