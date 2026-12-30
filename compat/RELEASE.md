@@ -21,7 +21,7 @@ Compressed swap in RAM for Windows, without a driver of its own, so Secure Boot 
 ### Known problems
 - xram can still close a program although memory is not really full. This happened in one of eleven rounds of a long test.
 - The crash fixes have only passed short tests in their final form.
-- Programs can stand still for several seconds, up to 20 in tests, when memory is full.
+- Going back to a program whose memory was moved out took 1 to 2 seconds on average in tests with heavy load, and sometimes over 3.
 - `swappiness max` makes programs very slow. Most of the other settings have hardly been tested.
 - On one PC, Ethernet was reported not to work after installing alpha.1. The cause is not known.
 

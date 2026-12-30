@@ -106,11 +106,11 @@ footer{padding-top:2rem;padding-bottom:3rem;border-top:1px solid var(--line);col
     </div>
     <div>
       <div class="warn">
-        <p><strong>This is an experiment, and it can crash Windows.</strong> It has done so in stress tests, and a crash loses unsaved work. It has never been tried on a physical PC.</p>
+        <p><strong>This is an experiment, and it can crash Windows.</strong> It has done so in stress tests, and a crash loses unsaved work. It has hardly been tried on physical PCs.</p>
         <p>Use a virtual machine or a spare PC, not one you need.</p>
       </div>
-      <a class="btn" href="https://github.com/LucaBonaldoIT/xram/releases/download/v0.1.0-alpha.1/xramd-0.1.0-alpha.1-x64.zip">Download more RAM</a>
-      <p class="small" style="margin-top:.9rem">Version 0.1.0-alpha.1, a 323 KB download, for 64-bit Windows 11. Free and open source. <a href="https://github.com/LucaBonaldoIT/xram/releases/tag/v0.1.0-alpha.1">Checksum and release notes</a></p>
+      <a class="btn" href="https://github.com/LucaBonaldoIT/xram/releases/download/v0.1.0-alpha.2/xramd-0.1.0-alpha.2-x64.zip">Download more RAM</a>
+      <p class="small" style="margin-top:.9rem">Version 0.1.0-alpha.2, a 331 KB download, for 64-bit Windows 11. Free and open source. <a href="https://github.com/LucaBonaldoIT/xram/releases/tag/v0.1.0-alpha.2">Checksum and release notes</a></p>
     </div>
   </div>
 </section>
@@ -138,7 +138,7 @@ footer{padding-top:2rem;padding-bottom:3rem;border-top:1px solid var(--line);col
   <p>No screwdriver needed. Extract the archive, then open Terminal as administrator in that folder.</p>
   <ol>
     <li>Install it, then restart Windows:<pre>.\xramd.exe install --experimental</pre></li>
-    <li>See what it is doing:<pre>&amp; "C:\Program Files\xram\xramd.exe" status</pre></li>
+    <li>See what it is doing, in a terminal opened as administrator:<pre>&amp; "C:\Program Files\xram\xramd.exe" status</pre></li>
     <li>Changed your mind? Remove it, restart Windows, and delete the folder <code>C:\Program Files\xram</code>:<pre>&amp; "C:\Program Files\xram\xramd.exe" uninstall</pre></li>
   </ol>
   <p>If Windows no longer starts properly, start it in Safe Mode. xram does not run there, so you can remove it.</p>
