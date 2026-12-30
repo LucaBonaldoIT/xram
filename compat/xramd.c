@@ -645,29 +645,30 @@ static void queue(slot *c)
  * than RAM. */
 static int nearly_full(const xr_stats *st, ULONGLONG now)
 {
-    static int64_t stored0, mem0, stored1, compr1;
+    static int64_t stored0, mem0, pages1, bytes1, compr1;
     static ULONGLONG t0, t1, since, old_since;
-    static int poor, old_poor, old_said;
+    static int poor, old_poor, old_said;        /* poor: windows in a row */
     MEMORYSTATUSEX m = { sizeof m };
     int64_t stored = (st->pages_zstd + st->pages_raw + st->pages_fill) * XR_PAGE, mem = st->mem_bytes - st->reserve_bytes;
     if (stored - stored0 > (32 << 20) || now - t0 > 1000) {
         if (stored - stored0 > (4 << 20)) old_poor = mem - mem0 > (stored - stored0) / 4 * 3;
         stored0 = stored; mem0 = mem; t0 = now;
     }
-    /* Judge by what was added, over at least 32 MB: with less, pages that are
-       replaced say more than new ones. A verdict without new data expires. */
+    /* Judge by all that was written, 64 MB at a time, and only if the store grew
+     * by it: a program that rewrites the same data fills nothing. One window is
+     * not enough, as any program may load a few pictures. A verdict without new
+     * data expires. */
     if (!GlobalMemoryStatusEx(&m)) return 0;
-    if (stored < stored1) { stored1 = stored; compr1 = st->compr_bytes; }
-    if (stored - stored1 > (32 << 20)) {
-        /* Pages come and go, and these are net numbers: new ordinary pages in
-         * place of nearly empty ones look like data that does not compress. */
-        poor = st->compr_bytes - compr1 > (stored - stored1) / 4 * 3 && (uint64_t)st->pages_raw * XR_PAGE > m.ullTotalPhys / 32;
-        stored1 = stored; compr1 = st->compr_bytes; t1 = now;
-    } else if (now - t1 > 2 * FULL_MS) poor = 0;
+    if (st->new_pages - pages1 >= (64 << 20) / XR_PAGE) {
+        int64_t bytes = st->new_bytes - bytes1;
+        if (bytes > (st->new_pages - pages1) * XR_PAGE / 4 * 3 && st->compr_bytes - compr1 > bytes / 2 && (uint64_t)st->pages_raw * XR_PAGE > m.ullTotalPhys / 32) poor++;
+        else poor = 0;
+        pages1 = st->new_pages; bytes1 = st->new_bytes; compr1 = st->compr_bytes; t1 = now;
+    } else if (now - t1 > 3 * FULL_MS) poor = 0;
     if (!old_poor || (uint64_t)mem < m.ullTotalPhys / 5 * 2 || m.ullAvailPhys > m.ullTotalPhys / 12) old_since = 0, old_said = 0;
     else if (!old_since) old_since = now;
     else if (now - old_since >= FULL_MS / 2 && !old_said) { old_said = 1; g_shared->alarm_old++; }
-    if (!poor || (uint64_t)mem < m.ullTotalPhys / 5 * 2 || m.ullAvailPhys > m.ullTotalPhys / 12) { since = 0; return 0; }
+    if (poor < 2 || (uint64_t)mem < m.ullTotalPhys / 5 * 2 || m.ullAvailPhys > m.ullTotalPhys / 12) { since = 0; return 0; }
     if (!since) since = now;
     g_shared->early_avail = m.ullAvailPhys;
     return now - since >= FULL_MS / 2;
@@ -1707,12 +1708,12 @@ static DWORD WINAPI improve(void *arg)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     for (;;) {
         xr_stats s = g_shared->stats;
-        int calm = cpu_busy() < 60 && s.reserve_bytes > RESERVE / 2 && WaitForSingleObject(g_full, 0) != WAIT_OBJECT_0;
+        int calm = cpu_busy() < 40 && s.reserve_bytes > RESERVE / 2 && WaitForSingleObject(g_full, 0) != WAIT_OBJECT_0;
         if (!calm) { Sleep(500); continue; }
         for (i = 0; i < 10; i++, Sleep(20)) {       /* about 200 ms per look at the PC */
             ULONGLONG t = GetTickCount64();
             int k;
-            for (k = 0; k < 4096 && p < g.pages && GetTickCount64() - t < 8; k++) {
+            for (k = 0; k < 4096 && p < g.pages && GetTickCount64() - t < 5; k++) {
                 int saved = xr_recompress(g.store, w, p++, old);
                 if (saved > 0) InterlockedAdd64(&g_shared->saved, saved);
             }
