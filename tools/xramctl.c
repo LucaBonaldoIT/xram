@@ -222,7 +222,7 @@ static int swap_on(void)
 {
     wchar_t vol[MAX_PATH], path[MAX_PATH + 32], cmd[MAX_PATH + 96], fs[32] = L"", sys[MAX_PATH];
     ULARGE_INTEGER avail;
-    LARGE_INTEGER size, least;
+    LARGE_INTEGER size;
     UNICODE_STRING us;
     NTSTATUS st;
     create_paging_file_t create;
@@ -252,12 +252,11 @@ static int swap_on(void)
     us.Buffer = path;
     us.Length = (USHORT)(wcslen(path) * 2);
     us.MaximumLength = us.Length + 2;
-    /* Start small and let Windows grow it. When Windows shrinks it again, NTFS
-     * unmaps the freed part, which is how xram learns that data is dead. */
-    least.QuadPart = min(size.QuadPart, 256ll << 20);
-    st = create(&us, &least, &size, 0);
+    /* Full size at once: free pages cost nothing, and programs are refused
+     * memory while Windows is still busy growing a pagefile. */
+    st = create(&us, &size, &size, 0);
     if (st < 0) { say(L"error: NtCreatePagingFile failed: 0x%08lX", (unsigned long)st); return 1; }
-    say(L"Swap is on: %lld to %lld MB on xram disk %d", least.QuadPart >> 20, size.QuadPart >> 20, disk);
+    say(L"Swap is on: %lld MB on xram disk %d", size.QuadPart >> 20, disk);
     return 0;
 }
 

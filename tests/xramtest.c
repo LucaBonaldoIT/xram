@@ -2,7 +2,9 @@
  * Copyright (C) 2026 Luca Bonaldo */
 /* Driver tests. For test machines only.
  *   xramtest disk <PhysicalDrive number> <seconds>   destroys the xram disk's contents
- *   xramtest mem <MB> <seconds> [percent random]     fills and re-checks memory */
+ *   xramtest mem <MB> <seconds> [percent random]     fills and re-checks memory
+ *   xramtest apps <count> <MB each> <seconds>        switches between programs
+ * "apps" works with any swap, so that xram can be compared with Windows' own. */
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <winioctl.h>
@@ -150,8 +152,107 @@ static int mem_test(uint64_t mb, int seconds)
     return filled ? 0 : 1;
 }
 
+/* One program of the "apps" test: when told to, it goes through all its memory
+ * in runs of 16 pages, in random order, checks it, and changes a tenth. */
+static int app_child(int id, uint64_t mb)
+{
+    char n[64];
+    HANDLE go, done;
+    uint64_t pages = mb << 8, runs = pages / 16, s = id * 7331 + 99, i, k, tmp[PAGE / 8];
+    uint32_t *order = malloc(runs * 4);
+    sprintf(n, "xrgo%d", id); go = OpenEventA(EVENT_ALL_ACCESS, FALSE, n);
+    sprintf(n, "xrdone%d", id); done = OpenEventA(EVENT_ALL_ACCESS, FALSE, n);
+    g_mem = VirtualAlloc(NULL, mb << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!g_mem || !order || !go || !done) return 3;
+    for (i = 0; i < runs; i++) order[i] = (uint32_t)i;
+    for (i = 0; i < pages; i++) gen(g_mem + i * 512, rnd(&s) | 1);
+    for (;;) {
+        SetEvent(done);
+        WaitForSingleObject(go, INFINITE);
+        for (i = runs - 1; i; i--) { uint32_t j = (uint32_t)(rnd(&s) % (i + 1)), t = order[i]; order[i] = order[j]; order[j] = t; }
+        for (i = 0; i < runs; i++)
+            for (k = 0; k < 16; k++) {
+                uint64_t *p = g_mem + ((uint64_t)order[i] * 16 + k) * 512;
+                if (rnd(&s) % 8 == 0) { gen(tmp, p[0]); if (memcmp(tmp, p, PAGE)) return 4; }
+                else if (!(p[0] & 1)) return 4;
+                if (rnd(&s) % 10 == 0) gen(p, rnd(&s) | 1);
+            }
+    }
+}
+
+static int cmp_double(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static uint64_t cpu_busy(uint64_t *total)
+{
+    FILETIME i, k, u;
+    uint64_t a, b, c;
+    GetSystemTimes(&i, &k, &u);
+    memcpy(&a, &i, 8); memcpy(&b, &k, 8); memcpy(&c, &u, 8);
+    *total = b + c;
+    return b + c - a;
+}
+
+static int apps_test(int count, int mb, int seconds)
+{
+    static PROCESS_INFORMATION pi[64];
+    static HANDLE go[64], done[64];
+    static double ms[100000];
+    char self[MAX_PATH], cmd[MAX_PATH + 64], n[64];
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl = { 0 };
+    LARGE_INTEGER f, a, b;
+    uint64_t end, c0, c1, t0, t1, fill;
+    int i, k = 0, prev = -1;
+    double sum = 0;
+    CHECK(count > 1 && count <= 64);
+    jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof jl);
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    QueryPerformanceFrequency(&f);
+    fill = GetTickCount64();
+    for (i = 0; i < count; i++) {
+        STARTUPINFOA si = { sizeof si };
+        HANDLE w[2];
+        sprintf(n, "xrgo%d", i); go[i] = CreateEventA(NULL, FALSE, FALSE, n);
+        sprintf(n, "xrdone%d", i); done[i] = CreateEventA(NULL, FALSE, FALSE, n);
+        sprintf(cmd, "\"%s\" app %d %d", self, i, mb);
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi[i]));
+        AssignProcessToJobObject(job, pi[i].hProcess);
+        ResumeThread(pi[i].hThread);
+        w[0] = done[i]; w[1] = pi[i].hProcess;
+        if (WaitForMultipleObjects(2, w, FALSE, INFINITE) != WAIT_OBJECT_0) { printf("apps: program %d did not start: not enough memory\n", i + 1); return 1; }
+    }
+    fill = GetTickCount64() - fill;
+    end = GetTickCount64() + seconds * 1000ull;
+    srand(1);
+    c0 = cpu_busy(&t0);
+    while (GetTickCount64() < end && k < 100000) {
+        HANDLE w[2];
+        do i = rand() % count; while (i == prev);
+        prev = i;
+        QueryPerformanceCounter(&a);
+        SetEvent(go[i]);
+        w[0] = done[i]; w[1] = pi[i].hProcess;
+        if (WaitForMultipleObjects(2, w, FALSE, INFINITE) != WAIT_OBJECT_0) {
+            DWORD code = 0;
+            GetExitCodeProcess(pi[i].hProcess, &code);
+            printf("FAIL apps: program %d ended with code %lu%s\n", i + 1, code, code == 4 ? " (wrong data)" : "");
+            return 1;
+        }
+        QueryPerformanceCounter(&b);
+        ms[k] = (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+        sum += ms[k++];
+    }
+    c1 = cpu_busy(&t1);
+    qsort(ms, k, sizeof *ms, cmp_double);
+    printf("apps: %d x %d MB, opened in %.1f s, %d switches: mean %.0f ms, median %.0f, 95%% %.0f, worst %.0f, CPU %.0f%%, no wrong data\n",
+           count, mb, fill / 1000.0, k, sum / k, ms[k / 2], ms[k * 95 / 100], ms[k - 1], 100.0 * (c1 - c0) / (t1 - t0));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "app")) return app_child(atoi(argv[2]), strtoull(argv[3], NULL, 10));
+    if (argc == 5 && !strcmp(argv[1], "apps")) return apps_test(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     if (argc == 4 && !strcmp(argv[1], "disk")) return disk_test(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 4 && !strcmp(argv[1], "mem")) {
         if (argc > 4) g_random = atoi(argv[4]);
