@@ -21,8 +21,10 @@
 #define RETRY_MS 50
 #define RETRY_COUNT 600         /* 30 s, well below the 60 s disk timeout */
 #define FULL_MS 1000            /* no gain for this long means memory is full */
-#define STASH_BLOCKS (64u * 16)  /* 64 MB, given back to Windows when memory is full */
-#define STASH_STEP (4u * 16)    /* 4 MB at a time */
+#define STASH_MAX_MB 256u       /* given back to Windows when memory is full: 1/32 of RAM, at most this */
+#define STASH_STEP (4u * 16)    /* 4 MB at a time, */
+#define STASH_STEP_MS 40        /* and not faster than this: else the program that is being
+                                   closed uses it all up while it still runs */
 #define DIRECT_PAGES 16u        /* largest read done in the caller */
 #define DIRECT_STACK 7168u      /* bytes of stack that must be left for it */
 #define PENDING 0xFF            /* not an SRB status: the write was set aside */
@@ -55,7 +57,7 @@ struct adapter {
     PKEVENT low;                /* Windows' own low memory signal */
     HANDLE low_handle;
     void *stash;                /* free blocks, linked through their first bytes */
-    ULONG stash_n;
+    ULONG stash_n, stash_max;
     volatile LONG stop;
     ULONG nworkers;
     worker_t workers[MAX_WORKERS];
@@ -414,7 +416,7 @@ static void stash_release(adapter *a, ULONG n)
 
 static void stash_fill(adapter *a, ULONG n)
 {
-    while (n-- && a->stash_n < STASH_BLOCKS) {
+    while (n-- && a->stash_n < a->stash_max) {
         void **p = (void **)xr_block_alloc();
         if (!p) return;
         *p = a->stash;
@@ -432,7 +434,7 @@ static VOID maint_main(PVOID ctx)
     LARGE_INTEGER t;
     int64_t last_nomem = 0;
     int64_t base = 0;
-    ULONGLONG next = 0, retry = 0, dry = 0;
+    ULONGLONG next = 0, retry = 0, dry = 0, released = 0;
     t.QuadPart = -10000ll * RETRY_MS;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     while (!a->stop) {
@@ -442,7 +444,8 @@ static VOID maint_main(PVOID ctx)
         int full;
         KeWaitForSingleObject(&a->maint, Executive, KernelMode, FALSE, &t);
         if (KeReadStateEvent(a->full) && a->stash) {
-            stash_release(a, STASH_STEP);
+            now = KeQueryInterruptTime();
+            if (now - released >= STASH_STEP_MS * 10000ull) { stash_release(a, STASH_STEP); released = now; }
             full = 0;                   /* leave that memory to Windows */
         } else {
             /* Also once the stash is spent: a program cannot finish closing
@@ -558,6 +561,7 @@ static ULONG find_adapter(PVOID ext, PVOID hw, PVOID bus, PVOID lower, PCHAR arg
     KeInitializeSemaphore(&a->qsem, 0, MAXLONG);
     KeInitializeEvent(&a->maint, SynchronizationEvent, FALSE);
     a->pages = bytes / XR_PAGE;
+    a->stash_max = (ULONG)(min(ram_bytes() / 32 / MB, STASH_MAX_MB) * (MB / XR_BLOCK));
     if (xr_create(&a->store, a->pages, g_cfg.limit_mb * MB, g_cfg.reserve_mb * MB) != XR_OK) { a->store = NULL; return SP_RETURN_ERROR; }
     a->full = IoCreateNotificationEvent(&full, &a->full_handle);
     if (!a->full) a->full_handle = NULL;

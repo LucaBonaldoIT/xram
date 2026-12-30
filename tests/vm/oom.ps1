@@ -15,7 +15,7 @@ function Invoke-Limited([int]$Seconds, [scriptblock]$Block, $Arg) {
     if (Wait-Job $j -Timeout $Seconds) { Receive-Job $j -ErrorAction SilentlyContinue } else { Stop-Job $j }
 }
 $start = Invoke-Limited 35 {
-    $log = if (Get-Process xramd -ErrorAction SilentlyContinue) { "C:\xram\compat\xramd.txt" } else { "C:\Program Files\xram\xram.log" }
+    $log = if ((Get-Service xramd -ErrorAction SilentlyContinue).Status -eq "Running") { "C:\Program Files\xram\xramd.log" } elseif (Get-Process xramd -ErrorAction SilentlyContinue) { "C:\xram\compat\xramd.txt" } else { "C:\Program Files\xram\xram.log" }
     Get-Process hog, small, xramtest -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep 1
     Copy-Item C:\xram\pkg\xramtest.exe C:\xram\hog.exe -Force
@@ -31,7 +31,7 @@ $start = Invoke-Limited 35 {
 if (-not $start) { 'FAIL: could not start the test'; exit 1 }
 Start-Sleep 28
 $r = Invoke-Limited 40 {
-    $log = if (Get-Process xramd -ErrorAction SilentlyContinue) { "C:\xram\compat\xramd.txt" } else { "C:\Program Files\xram\xram.log" }
+    $log = if ((Get-Service xramd -ErrorAction SilentlyContinue).Status -eq "Running") { "C:\Program Files\xram\xramd.log" } elseif (Get-Process xramd -ErrorAction SilentlyContinue) { "C:\xram\compat\xramd.txt" } else { "C:\Program Files\xram\xram.log" }
     [pscustomobject]@{
         Boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks
         Hog = [bool](Get-Process hog -ErrorAction SilentlyContinue); Small = [bool](Get-Process small -ErrorAction SilentlyContinue)
