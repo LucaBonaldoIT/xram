@@ -11,9 +11,9 @@ function Invoke-InVm([scriptblock]$Do, $Argument, [int]$Seconds) {
 }
 while ((Get-Date) -lt $end) {
     $round++
-    $boot = (Invoke-InVm { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; shutdown /r /f /t 0 } $null 60)[0]
+    $boot = @(Invoke-InVm { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; shutdown /r /f /t 0 } $null 60)[0]
     Start-Sleep 20
-    $new = (Invoke-InVm { Start-Sleep 50; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; (Get-CimInstance Win32_PageFileUsage | Measure-Object AllocatedBaseSize -Sum).Sum } $null 170)
+    $new = @(Invoke-InVm { Start-Sleep 50; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; (Get-CimInstance Win32_PageFileUsage | Measure-Object AllocatedBaseSize -Sum).Sum } $null 170)
     if ($new[0] -eq $boot -or [int]$new[1] -lt 5000) { "round $round FAIL after the restart: $new"; return }
     foreach ($t in 'apps 8 700 30', 'full', 'apps 10 700 30', 'pressure', 'apps 12 700 30', 'full' | Sort-Object { Get-Random }) {
         $o = switch -Wildcard ($t) {
@@ -21,7 +21,7 @@ while ((Get-Date) -lt $end) {
             'full' { powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\oom.ps1" -HogMB 7000 }
             'pressure' { powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\pressure.ps1" }
         }
-        $now = (Invoke-InVm { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks } $null 100)[0]
+        $now = @(Invoke-InVm { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks } $null 100)[0]
         $ok = "$o" -match 'PASS|no wrong data' -and "$o" -notmatch 'FAIL|crash' -and $now -eq $new[0]
         if (-not $ok) { "round $round FAIL in '$t' at $(Get-Date -Format HH:mm:ss): boot changed: $($now -ne $new[0]); $("$o".Substring(0, [Math]::Min(700, "$o".Length)))"; return }
         $done[($t -split ' ')[0]]++

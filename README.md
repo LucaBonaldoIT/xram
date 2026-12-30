@@ -47,11 +47,28 @@ pagefile and Windows' own memory compression turned off:
 | Program filling and re-checking 7,000 MB for 50 s | 1.19 million page checks, no wrong data |
 | Data held by xram at that point | 6,125 MB in 2,382 MB of RAM (2.57:1) |
 | RAM held by xram 4 s after a 7,000 MB program closes | 268 to 286 MB (about 1,950 MB without releasing freed pages) |
-| 7,000 MB of random, incompressible data, 5 times in a row | The program was closed each time, after 2.7 to 9.4 s; Windows and a second program kept running |
-| Both kinds of test with Driver Verifier's standard checks | Passed |
+| 7,000 MB of random, incompressible data, 8 times in a row, with Driver Verifier's standard checks | The program was closed each time, after 0.8 to 4.6 s; Windows and a second program kept running |
 
-The test data is synthetic, so real programs will compress differently. These are
-short tests: nothing has run for days yet.
+The data in these tests is synthetic, and the tests are short: nothing has run for
+days yet.
+
+### Compared with Windows' own compression
+
+Switching between programs of 700 MB each, filled with memory taken from real
+programs, in the same VM with 6 GB of RAM. Time until a program has gone through
+all its memory again, after another one was used:
+
+| Programs | | xram | Windows' memory compression | Pagefile on disk only |
+|---|---|---|---|---|
+| 8 | mean / worst | 645 / 1,523 ms | **274** / 2,400 ms | 1,369 / 12,621 ms |
+| 10 | mean / worst | **920** / 1,521 ms | 1,025 / 7,633 ms | 1,957 / 8,895 ms |
+| 12 | mean / worst | 1,569 / 4,528 ms | **1,403** / 8,255 ms | 1,977 / 6,477 ms |
+
+So xram is not faster in general. Windows' own compression has the better average
+at light load, as it uses a lighter algorithm and needs no disk in between. xram's
+longest waits are shorter, because nothing ever goes to a disk. It also used more
+CPU time than Windows at the two higher loads (55 to 65% against 37 to 38%). These
+are single runs of one minute each, on a VM's virtual disk.
 
 ## How the engine works
 
@@ -123,7 +140,7 @@ out\rel\core_test.exe
 
 The driver also needs the Windows Driver Kit. `build-driver.cmd` and
 `build-tools.cmd` build it and the control tool, and `tests\sign-driver.ps1` makes
-a test-signed package.
+a test-signed package. `build-compat.cmd` builds `xramd`, which needs no driver kit.
 
 Smart App Control blocks locally built programs. If it is on, run the tests in a
 virtual machine; `tests\vm\create-vm.ps1` creates one with Hyper-V.
@@ -132,6 +149,7 @@ virtual machine; `tests\vm\create-vm.ps1` creates one with Hyper-V.
 |---|---|
 | `core/` | Compression engine, shared by the driver and the tests |
 | `driver/` | StorPort virtual disk driver |
+| `compat/` | `xramd`, the version without a driver |
 | `tools/` | `xramctl`, the control tool and boot service |
 | `tests/` | Engine tests and test VM setup |
 | `third_party/` | [Zstandard](https://github.com/facebook/zstd) |
