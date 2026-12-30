@@ -26,3 +26,18 @@ jobs:
       - name: Run
         shell: cmd
         run: out\${{ matrix.variant }}\core_test.exe 20 ${{ matrix.corpus }}
+  connections:
+    name: Connections of xramd
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: cmd
+        run: build-tests.cmd iscsi
+      - name: Lost connections
+        shell: cmd
+        run: out\iscsi\iscsi_test.exe 20 1 60
+      - name: Resets, and requests that arrive late
+        shell: cmd
+        run: out\iscsi\iscsi_test.exe 20 5 20 1
