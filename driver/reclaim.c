@@ -8,7 +8,8 @@
  * "allocated" and one for "reserved". Its place differs between builds, and
  * reading it wrongly would destroy live data. Therefore:
  *
- * - it is only read on builds listed in layouts.h, recognised by the kernel image;
+ * - it is only read if the layout is known for exactly this kernel image, from
+ *   layouts.h or from Microsoft's symbols (tools/symbols.c);
  * - it is copied under Windows' own lock for it, together with the free count;
  * - the copy must agree with that count exactly, or nothing is released;
  * - a page must be neither allocated nor reserved;
@@ -25,6 +26,7 @@ static const layout g_layouts[] = { XRAM_LAYOUTS };
 
 static const layout *find_layout(UCHAR **base, xram_reclaim *r)
 {
+    static layout given;        /* never changed once in use */
     UNICODE_STRING us = RTL_CONSTANT_STRING(L"MmGetSystemRoutineAddress");
     PVOID fn = MmGetSystemRoutineAddress(&us), b = NULL;
     ULONG pe, i;
@@ -36,7 +38,10 @@ static const layout *find_layout(UCHAR **base, xram_reclaim *r)
     r->kernel_size = *(ULONG *)(*base + pe + 0x50);
     for (i = 0; i < RTL_NUMBER_OF(g_layouts); i++)
         if (g_layouts[i].time == r->kernel_time && g_layouts[i].image_size == r->kernel_size) return &g_layouts[i];
-    return NULL;
+    if (given.time) return &given;
+    if (r->layout.time != r->kernel_time || r->layout.image_size != r->kernel_size || !layout_sane(&r->layout)) return NULL;
+    given = r->layout;
+    return &given;
 }
 
 static int readable(const void *p, SIZE_T n)

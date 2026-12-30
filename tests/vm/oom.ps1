@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Fills the test VM's memory with incompressible data. Expected: xram closes the
-# large program, the small one survives, and Windows keeps running.
+# large program, the small one survives, and Windows keeps running. Works with the
+# driver and with xramd, whichever is running.
 param([int]$HogMB = 7000)
 . "$PSScriptRoot\vm.ps1"
 # Runs a block in the guest, giving up after a time limit even if the guest hangs.
@@ -14,6 +15,7 @@ function Invoke-Limited([int]$Seconds, [scriptblock]$Block, $Arg) {
     if (Wait-Job $j -Timeout $Seconds) { Receive-Job $j -ErrorAction SilentlyContinue } else { Stop-Job $j }
 }
 $start = Invoke-Limited 35 {
+    $log = if (Get-Process xramd -ErrorAction SilentlyContinue) { "C:\xram\compat\xramd.txt" } else { "C:\Program Files\xram\xram.log" }
     Get-Process hog, small, xramtest -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep 1
     Copy-Item C:\xram\pkg\xramtest.exe C:\xram\hog.exe -Force
@@ -24,19 +26,20 @@ $start = Invoke-Limited 35 {
     $a = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -Command `"$cmd`""
     Register-ScheduledTask oom -Action $a -User SYSTEM -RunLevel Highest -Force | Out-Null
     Start-ScheduledTask oom
-    [pscustomobject]@{ Boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; Closed = @(Select-String 'closed hog\.exe' 'C:\Program Files\xram\xram.log').Count }
+    [pscustomobject]@{ Boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; Closed = @(Select-String 'closed hog\.exe' $log).Count }
 } $HogMB
 if (-not $start) { 'FAIL: could not start the test'; exit 1 }
 Start-Sleep 28
 $r = Invoke-Limited 40 {
+    $log = if (Get-Process xramd -ErrorAction SilentlyContinue) { "C:\xram\compat\xramd.txt" } else { "C:\Program Files\xram\xram.log" }
     [pscustomobject]@{
         Boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks
         Hog = [bool](Get-Process hog -ErrorAction SilentlyContinue); Small = [bool](Get-Process small -ErrorAction SilentlyContinue)
         FreeMB = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB)
-        Closed = @(Select-String 'closed hog\.exe' 'C:\Program Files\xram\xram.log').Count
+        Closed = @(Select-String 'closed hog\.exe' $log).Count
         HogOut = (Get-Content C:\xram\hog.txt) -join ' | '; SmallOut = (Get-Content C:\xram\small.txt -Tail 1)
-        Log = (Get-Content 'C:\Program Files\xram\xram.log' -Tail 4) -join ' | '
-        Status = (cmd /c 'C:\xram\pkg\xramctl.exe status 2>&1') -join "`n"
+        Log = (Get-Content $log | Where-Object { $_ -notmatch "^stored" } | Select-Object -Last 4) -join ' | '
+        Status = if ($log -match "xramd") { (Get-Content $log | Where-Object { $_ -match "^stored" } | Select-Object -Last 1) } else { (cmd /c 'C:\xram\pkg\xramctl.exe status 2>&1') -join "`n" }
     }
 }
 $v = Get-VM $XrVm

@@ -8,6 +8,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <winioctl.h>
+#include <tlhelp32.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,9 +26,20 @@ static uint64_t *g_mem;
 
 static uint64_t rnd(uint64_t *s) { uint64_t x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return *s = x; }
 
+/* Pages taken from real programs (see "sample"), if there are any. */
+static const uint64_t *g_sample;
+static uint64_t g_sample_n;
+
 /* The seed is in the first 8 bytes, so a page can be checked on its own. */
 static void gen(uint64_t *q, uint64_t seed)
 {
+    if (g_sample) {
+        memcpy(q, g_sample + (seed * 0x9E3779B97F4A7C15ull >> 20) % g_sample_n * 512, PAGE);
+        q[0] = seed;
+        q[256] ^= seed << 24;       /* no two pages are the same */
+        return;
+    }
+    {
     uint64_t s = seed * 0x9E3779B97F4A7C15ull | 1, i;
     int random;
     rnd(&s); rnd(&s);
@@ -37,6 +49,61 @@ static void gen(uint64_t *q, uint64_t seed)
         uint64_t r = rnd(&s);
         q[i] = random ? r : (r & 15) < 4 ? r >> 40 : (r & 16) ? 0 : 0x00007FF600000000ull + (r >> 52 << 4);
     }
+    }
+}
+
+/* Saves pages of all running programs, evenly, for "apps" to use. The file
+ * holds pieces of their memory: only for a test machine. */
+static int sample(const char *file, unsigned per_program)
+{
+    static BYTE b[PAGE];
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0), t;
+    PROCESSENTRY32 e = { sizeof e };
+    TOKEN_PRIVILEGES p = { 1 };
+    FILE *f = fopen(file, "wb");
+    unsigned long total = 0;
+    CHECK(f);
+    OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t);
+    p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    LookupPrivilegeValueA(NULL, "SeDebugPrivilege", &p.Privileges[0].Luid);
+    AdjustTokenPrivileges(t, FALSE, &p, 0, NULL, NULL);
+    if (Process32First(s, &e)) do {
+        HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, e.th32ProcessID);
+        MEMORY_BASIC_INFORMATION m;
+        BYTE *a;
+        size_t pages = 0, step, at = 0, i;
+        int pass;
+        if (!h) continue;
+        for (pass = 0, step = 0; pass < 2; pass++) {
+            for (a = NULL; VirtualQueryEx(h, a, &m, sizeof m) == sizeof m; a = (BYTE *)m.BaseAddress + m.RegionSize) {
+                SIZE_T r;
+                if (m.State != MEM_COMMIT || m.Type != MEM_PRIVATE || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+                if (!pass) { pages += m.RegionSize / PAGE; continue; }
+                for (i = 0; i < m.RegionSize / PAGE; i++)
+                    if (at++ % step == 0 && ReadProcessMemory(h, (BYTE *)m.BaseAddress + i * PAGE, b, PAGE, &r)) { fwrite(b, PAGE, 1, f); total++; }
+            }
+            step = pages / per_program + 1;
+        }
+        CloseHandle(h);
+    } while (Process32Next(s, &e));
+    fclose(f);
+    printf("sample: %lu pages\n", total);
+    return total < 1000;
+}
+
+static void use_sample(void)
+{
+    char n[MAX_PATH];
+    HANDLE f;
+    LARGE_INTEGER z;
+    if (!GetEnvironmentVariableA("XRAM_SAMPLE", n, MAX_PATH)) return;
+    f = CreateFileA(n, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &z));
+    g_sample_n = z.QuadPart / PAGE;
+    f = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+    CHECK(f);
+    g_sample = MapViewOfFile(f, FILE_MAP_READ, 0, 0, 0);
+    CHECK(g_sample && g_sample_n);
 }
 
 static DWORD WINAPI disk_thread(void *arg)
@@ -251,6 +318,8 @@ static int apps_test(int count, int mb, int seconds)
 
 int main(int argc, char **argv)
 {
+    use_sample();
+    if (argc == 4 && !strcmp(argv[1], "sample")) return sample(argv[2], atoi(argv[3]));
     if (argc == 4 && !strcmp(argv[1], "app")) return app_child(atoi(argv[2]), strtoull(argv[3], NULL, 10));
     if (argc == 5 && !strcmp(argv[1], "apps")) return apps_test(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     if (argc == 4 && !strcmp(argv[1], "disk")) return disk_test(atoi(argv[2]), atoi(argv[3]));
@@ -258,6 +327,8 @@ int main(int argc, char **argv)
         if (argc > 4) g_random = atoi(argv[4]);
         return mem_test(strtoull(argv[2], NULL, 10), atoi(argv[3]));
     }
-    printf("usage: xramtest disk <drive> <seconds> | xramtest mem <MB> <seconds> [percent random]\n");
+    printf("usage: xramtest disk <drive> <seconds> | xramtest mem <MB> <seconds> [percent random]\n"
+           "       xramtest apps <programs> <MB each> <seconds> | xramtest sample <file> <pages per program>\n"
+           "With XRAM_SAMPLE=<file>, programs hold pages from that sample instead of made-up ones.\n");
     return 2;
 }

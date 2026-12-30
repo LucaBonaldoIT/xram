@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Luca Bonaldo */
 #include "kdump.h"
+#include "../tools/symbols.h"
 #include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,12 +83,12 @@ static int open_dump(dump *d)
     return 1;
 }
 
-static const kd_layout g_layouts[] = { XRAM_LAYOUTS };
 
 static const char *read_maps(const dump *d, const wchar_t *tail, kd_result *r)
 {
     void *base = NULL;
-    const kd_layout *l = NULL;
+    static kd_layout known;
+    const kd_layout *l = &known;
     DWORD need;
     uint64_t part, f = 0, b, buf;
     uint8_t h[4096];
@@ -97,9 +98,8 @@ static const char *read_maps(const dump *d, const wchar_t *tail, kd_result *r)
     if (!get(d, (uint64_t)base, h, sizeof h)) return "the kernel's header is not in the dump";
     memcpy(&pe, h + 0x3C, 4);
     if (pe > 4096 - 0x100) return "the kernel has an unexpected header";
-    for (i = 0; i < ARRAYSIZE(g_layouts); i++)
-        if (!memcmp(h + pe + 8, &g_layouts[i].time, 4) && !memcmp(h + pe + 0x50, &g_layouts[i].image_size, 4)) l = &g_layouts[i];
-    if (!l) return "this build of Windows is not supported";
+    if (!known.time && !layout_known(&known)) return "the layout of this build of Windows is not known (see: xramctl symbols)";
+    if (memcmp(h + pe + 8, &known.time, 4) || memcmp(h + pe + 0x50, &known.image_size, 4)) return "the kernel is not the one on disk: restart Windows";
     part = (uint64_t)base + l->partition;
     if (!get(d, part + l->count, &n, 4) || !n || n > 16) return "unexpected structures (count)";
     for (i = 0; i < n && !f; i++) {

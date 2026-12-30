@@ -8,7 +8,7 @@ $j = Start-Job -ArgumentList $PSScriptRoot, $MB, $Seconds {
     $s = New-XrSession 20
     Invoke-Command $s -ArgumentList $mb, $seconds {
         param($mb, $seconds)
-        $log = 'C:\Program Files\xram\xram.log'
+        $log = if (Get-Process xramd -ErrorAction SilentlyContinue) { "C:\xram\compat\xramd.txt" } else { "C:\Program Files\xram\xram.log" }
         Get-Process hog, small, xramtest -ErrorAction SilentlyContinue | Stop-Process -Force
         Start-Sleep 1
         $before = @(Select-String 'Memory (was|is) full' $log).Count

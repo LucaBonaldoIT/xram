@@ -2,12 +2,20 @@
 # Starts xramd (xram without its driver) in the VM. Run "mode.ps1 none" first,
 # once, so that there is no other swap. -Restart restarts the VM before that.
 param([int]$DiskMB = 6144, [switch]$Restart)
-if ($Restart) { Stop-VM xram-test -TurnOff -Force; Start-VM xram-test; Start-Sleep 12 }
+# After a crash the first start can fail and leave the VM off or without an answer
+if ($Restart) {
+    foreach ($try in 1..4) {
+        Stop-VM xram-test -TurnOff -Force -ErrorAction SilentlyContinue; Start-VM xram-test
+        foreach ($i in 1..14) { if ((Get-VM xram-test).Heartbeat -match "^Ok") { break }; Start-Sleep 2 }
+        if ((Get-VM xram-test).Heartbeat -match "^Ok") { break }
+    }
+    Start-Sleep 4
+}
 $j = Start-Job -ArgumentList $PSScriptRoot, $DiskMB {
     param($dir, $mb)
     . "$dir\vm.ps1"
     $s = New-XrSession 60
-    Invoke-Command $s { $null = New-Item -ItemType Directory -Force C:\xram\compat; Get-Process xramd -ErrorAction SilentlyContinue | ForEach-Object { throw 'xramd is already running' } }
+    Invoke-Command $s { $null = New-Item -ItemType Directory -Force C:\xram\compat; if (Get-Process xramd -ErrorAction SilentlyContinue) { throw 'xramd is already running' } }
     Copy-Item "$XrRoot\out\compat\xramd.exe", "$XrRoot\out\tools\xramtest.exe" C:\xram\compat\ -ToSession $s -Force
     Invoke-Command $s -ArgumentList $mb {
         param($mb)

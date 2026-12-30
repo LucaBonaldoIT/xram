@@ -31,6 +31,8 @@ C_ASSERT(FIELD_OFFSET(proc_info, name) == 56 && FIELD_OFFSET(proc_info, pid) == 
 
 typedef NTSTATUS(NTAPI *query_system_t)(ULONG, PVOID, ULONG, PULONG);
 typedef NTSTATUS(NTAPI *query_process_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+typedef NTSTATUS(NTAPI *terminate_t)(HANDLE, NTSTATUS);
+static terminate_t p_terminate;     /* TerminateProcess reads the registry first, which may be paged out */
 static query_system_t p_query_system;
 static query_process_t p_query_process;
 static BYTE *g_procs;
@@ -120,13 +122,15 @@ static int close_largest(target_t *v, DWORD *error)
     AcquireSRWLockExclusive(&g_targets_lock);
     for (i = 0; i < TARGETS && !found; i++) {
         target_t *t = &g_targets[i];
+        NTSTATUS st;
         if (!t->h || WaitForSingleObject(t->h, 0) == WAIT_OBJECT_0) continue;
-        if (TerminateProcess(t->h, ERROR_NOT_ENOUGH_MEMORY)) {
+        st = p_terminate(t->h, (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */);
+        if (st >= 0) {
             *v = *t;
             memset(t, 0, sizeof *t);
             found = 1;
         } else {
-            *error = GetLastError();
+            *error = (DWORD)st;
         }
     }
     ReleaseSRWLockExclusive(&g_targets_lock);
@@ -141,7 +145,8 @@ int guard_init(HANDLE stop, HANDLE full, SIZE_T ws)
     g_full = full;
     p_query_system = (query_system_t)(void *)GetProcAddress(nt, "NtQuerySystemInformation");
     p_query_process = (query_process_t)(void *)GetProcAddress(nt, "NtQueryInformationProcess");
-    if (!stop || !full || !p_query_system || !p_query_process) return 0;
+    p_terminate = (terminate_t)(void *)GetProcAddress(nt, "NtTerminateProcess");
+    if (!stop || !full || !p_query_system || !p_query_process || !p_terminate) return 0;
     if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), ws, ws * 3, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) return 0;
     g_procs = (BYTE *)VirtualAlloc(NULL, PROC_BUF, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!g_procs || !VirtualLock(g_procs, PROC_BUF)) return 0;

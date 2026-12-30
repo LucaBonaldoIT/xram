@@ -5,6 +5,7 @@
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "../third_party/zstd/zdict.h"
 
 static volatile LONG64 g_live;      /* bytes allocated and not freed */
 static volatile LONG g_fail_blocks; /* nonzero: block allocations fail */
@@ -69,6 +70,45 @@ static void t_basic(void)
     xr_get_stats(z, &st);
     CHECK(st.mem_bytes == st.reserve_bytes && !st.compr_bytes && !st.pages_zstd && !st.pages_raw && !st.pages_fill);
     xr_destroy(z); xr_worker_destroy(w); CHECK(g_live == base);
+}
+
+/* Pages stored before and after the dictionary, together. */
+static void t_dict(void)
+{
+    LONG64 base = g_live;
+    xr_store *z; xr_worker *w = xr_worker_create(1), *w2 = xr_worker_create(1);
+    static uint8_t a[4096], b[4096], dict[16384], junk[4096];
+    static uint8_t train[2048 * 4096];
+    static size_t sizes[2048];
+    uint64_t i; size_t n; xr_stats s0, s1;
+    for (i = 0; i < 2048; i++) { gen(train + i * 4096, i * 8 + 3 + i % 5); sizes[i] = 4096; }
+    n = ZDICT_trainFromBuffer(dict, sizeof dict, train, sizes, 2048);
+    CHECK(!ZDICT_isError(n));
+    CHECK(w && w2); CHECK(xr_create(&z, 20000, 0, 1 << 20) == XR_OK);
+    for (i = 0; i < 10000; i++) { gen(a, i); CHECK(xr_store_page(z, w, i, a) == XR_OK); }
+    memset(junk, 'x', sizeof junk);
+    CHECK(xr_set_dict(z, 1, junk, sizeof junk) != XR_OK);       /* not a dictionary */
+    CHECK(xr_set_dict(z, 1, dict, 100) != XR_OK);
+    CHECK(xr_set_dict(z, 1, dict, 60000) != XR_OK);
+    for (i = 0; i < 64; i++) junk[i] = dict[i];
+    CHECK(xr_set_dict(z, 1, junk, sizeof junk) != XR_OK);       /* damaged */
+    CHECK(xr_set_dict(z, 1, dict, (uint32_t)n) == XR_OK);
+    CHECK(xr_set_dict(z, 1, dict, (uint32_t)n) != XR_OK);       /* only once */
+    xr_get_stats(z, &s0);
+    for (i = 10000; i < 20000; i++) { gen(a, i); CHECK(xr_store_page(z, i & 1 ? w : w2, i, a) == XR_OK); }
+    xr_get_stats(z, &s1);
+    CHECK(s1.pages_raw - s0.pages_raw < 1400);                  /* only the random ones */
+    printf("dictionary of %zu bytes: payload %lld KB without, %lld KB with\n", n, s0.compr_bytes >> 10, (s1.compr_bytes - s0.compr_bytes) >> 10);
+    for (i = 0; i < 20000; i++) { gen(a, i); CHECK(xr_load_page(z, i % 3 ? w : w2, i, b) == XR_OK); CHECK(!memcmp(a, b, 4096)); }
+    for (i = 0; i < 20000; i++) if (i % 5) CHECK(xr_discard(z, i, 1) == XR_OK);
+    xr_compact(z);
+    CHECK(xr_test_check(z));
+    for (i = 0; i < 20000; i += 5) { gen(a, i); CHECK(xr_load_page(z, w, i, b) == XR_OK); CHECK(!memcmp(a, b, 4096)); }
+    for (i = 10005; i < 11000; i += 5) if (i % 8 > 1) { CHECK(xr_test_flip(z, i, 77)); CHECK(xr_load_page(z, w, i, b) == XR_CORRUPT); }
+    CHECK(xr_discard(z, 0, 20000) == XR_OK);
+    xr_get_stats(z, &s1);
+    CHECK(!s1.compr_bytes && !s1.pages_zstd && s1.mem_bytes == s1.reserve_bytes);
+    xr_destroy(z); xr_worker_destroy(w); xr_worker_destroy(w2); CHECK(g_live == base);
 }
 
 static void t_nomem(void)
@@ -284,7 +324,8 @@ int main(int argc, char **argv)
     int i;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 3 && !strcmp(argv[1], "drop")) { t_drop(); t_drop_threads(atoi(argv[2])); CHECK(g_live == 0); printf("ALL PASSED\n"); return 0; }
-    t_basic(); t_nomem(); t_corrupt(); t_stack(); t_drop(); t_threads(argc > 1 ? atoi(argv[1]) : 5); t_drop_threads(argc > 1 ? atoi(argv[1]) : 5);
+    if (argc == 2 && !strcmp(argv[1], "dict")) { t_dict(); printf("ALL PASSED\n"); return 0; }
+    t_basic(); t_dict(); t_nomem(); t_corrupt(); t_stack(); t_drop(); t_threads(argc > 1 ? atoi(argv[1]) : 5); t_drop_threads(argc > 1 ? atoi(argv[1]) : 5);
     for (i = 2; i < argc; i++) bench(argv[i]);
     CHECK(g_live == 0);
     printf("ALL PASSED\n");

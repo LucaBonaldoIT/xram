@@ -4,6 +4,8 @@
 #ifndef XRAM_IOCTL_H
 #define XRAM_IOCTL_H
 
+#include "layouts.h"
+
 #define XRAM_VENDOR    "XRAM    "           /* 8 characters */
 #define XRAM_PRODUCT   "Compressed RAM  "   /* 16 characters */
 #define XRAM_SIGNATURE "XRAMCTL1"           /* SRB_IO_CONTROL.Signature */
@@ -39,10 +41,22 @@ typedef struct {
     unsigned __int64 released;  /* out */
     unsigned __int64 reads[4];  /* out: reads of released pages: gap, free, in use, unknown */
     struct { unsigned int page, count, first, last; } odd[4]; /* out: samples of "in use" */
+    xram_layout layout;         /* in: used if the driver does not know this build itself; all zero if unknown */
     unsigned int runs, name_bytes;
     wchar_t name[XRAM_MAX_NAME]; /* as given to NtCreatePagingFile */
     xram_run run[XRAM_MAX_RUNS];
 } xram_reclaim;
+
+/* A zstd dictionary for all pages stored from now on (see tools/dict.c). Sent
+ * the same way, once. */
+#define XRAM_DICT_MAGIC 0x54434944u         /* DICT */
+#define XRAM_DICT_MAX 16384u
+typedef struct {
+    unsigned int magic, bytes;
+    unsigned int result;                    /* out: XR_* */
+    unsigned int reserved;
+    unsigned char data[XRAM_DICT_MAX];
+} xram_dict;
 
 /* Notification event, set by the driver while writes find no memory. */
 #define XRAM_FULL_EVENT L"\\KernelObjects\\XramMemoryFull"

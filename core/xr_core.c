@@ -28,7 +28,10 @@
 #define GROUPS 4u
 #define STRIPES 1024u
 
-enum { ST_EMPTY = 0, ST_FILL, ST_ZSTD, ST_RAW, ST_DROPPED };
+enum { ST_EMPTY = 0, ST_FILL, ST_ZSTD, ST_RAW, ST_DROPPED, ST_ZDICT };
+
+/* States whose data is in a block. */
+static int is_object(uint32_t state) { return state == ST_ZSTD || state == ST_RAW || state == ST_ZDICT; }
 
 typedef struct {
     union {
@@ -71,6 +74,11 @@ struct xr_store {
     uint64_t reserve_n, reserve_target, held_blocks;
 
     size_t table_bytes, blocks_bytes;
+
+    const ZSTD_CDict *volatile cdict;   /* set once, and last */
+    const ZSTD_DDict *ddict;
+    void *dict_mem;
+    size_t dict_bytes;
     xr_stats st;
 };
 
@@ -79,6 +87,8 @@ struct xr_worker {
     ZSTD_DCtx *dctx;
     size_t cbytes, dbytes;
     void *cmem, *dmem;
+    const ZSTD_CDict *cdict;    /* the one cctx refers to */
+    void *unused;               /* keeps the size a multiple of 16 */
     __declspec(align(16)) uint8_t page[XR_PAGE];
     __declspec(align(16)) uint8_t obj[XR_PAGE];
 };
@@ -262,6 +272,7 @@ static void entry_count(xr_store *z, const entry_t *e, int64_t d)
     switch (e->state) {
     case ST_FILL: xr_add64(&z->st.pages_fill, d); break;
     case ST_RAW:  xr_add64(&z->st.pages_raw, d); xr_add64(&z->st.compr_bytes, d * XR_PAGE); break;
+    case ST_ZDICT:
     case ST_ZSTD: xr_add64(&z->st.pages_zstd, d); xr_add64(&z->st.compr_bytes, d * e->u.o.size); break;
     }
 }
@@ -272,7 +283,7 @@ static void entry_count(xr_store *z, const entry_t *e, int64_t d)
 static void entry_release(xr_store *z, uint64_t page, const entry_t *old)
 {
     entry_count(z, old, -1);
-    if (old->state == ST_ZSTD || old->state == ST_RAW) {
+    if (is_object(old->state)) {
         uint32_t ci = entry_cls(z, old);
         xr_irql_t q = xr_lock(&z->cls[ci].lock);
         slot_free(z, ci, old->u.o.block, old->u.o.slot, (uint32_t)page, 0);
@@ -321,13 +332,17 @@ int xr_store_page(xr_store *z, xr_worker *w, uint64_t page, const void *src)
         return XR_OK;
     }
 
+    if (w->cdict != z->cdict) {
+        w->cdict = z->cdict;
+        ZSTD_CCtx_refCDict(w->cctx, w->cdict);
+    }
     n = ZSTD_compress2(w->cctx, w->obj, XR_MAX_OBJ, w->page, XR_PAGE);
     if (ZSTD_isError(n) || n == 0) {
         e.state = ST_RAW;
         n = XR_PAGE;
         data = w->page;
     } else {
-        e.state = ST_ZSTD;
+        e.state = w->cdict ? ST_ZDICT : ST_ZSTD;
         data = w->obj;
     }
     e.u.o.size = (uint16_t)n;
@@ -343,7 +358,7 @@ int xr_store_page(xr_store *z, xr_worker *w, uint64_t page, const void *src)
     e.u.o.block = id;
     e.u.o.slot = (uint16_t)slot;
     dst = slot_ptr(z, &z->blocks[id], slot);
-    if (e.state == ST_ZSTD) dst += HDR;
+    if (e.state != ST_RAW) dst += HDR;
     memcpy(dst, data, n);
     entry_replace(z, page, &e);
     return XR_OK;
@@ -362,7 +377,7 @@ int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst)
     l = stripe_of(z, page);
     q = xr_lock(l);
     e = z->table[page];
-    if (e.state == ST_ZSTD || e.state == ST_RAW) {
+    if (is_object(e.state)) {
         const block_t *b;
         const uint8_t *p;
         if (e.u.o.block >= z->max_blocks) xr_panic("entry", page, e.u.o.block);
@@ -371,7 +386,7 @@ int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst)
             owner_get(z, b, e.u.o.slot) != (uint32_t)page)
             xr_panic("entry owner", page, e.u.o.block);
         p = slot_ptr(z, b, e.u.o.slot);
-        if (e.state == ST_ZSTD) memcpy(w->obj, p + HDR, e.u.o.size);
+        if (e.state != ST_RAW) memcpy(w->obj, p + HDR, e.u.o.size);
         else memcpy(w->page, p, XR_PAGE);
     }
     xr_unlock(l, q);
@@ -388,6 +403,9 @@ int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst)
         break;
     case ST_ZSTD:
         bad = ZSTD_decompressDCtx(w->dctx, w->page, XR_PAGE, w->obj, e.u.o.size) != XR_PAGE;
+        break;
+    case ST_ZDICT:
+        bad = ZSTD_decompress_usingDDict(w->dctx, w->page, XR_PAGE, w->obj, e.u.o.size, z->ddict) != XR_PAGE;
         break;
     case ST_RAW:
         break;
@@ -413,6 +431,8 @@ int xr_discard(xr_store *z, uint64_t page, uint64_t count)
 }
 
 void xr_count_lost(xr_store *z) { xr_add64(&z->st.err_dropped, 1); }
+
+int xr_is_dropped(const xr_store *z, uint64_t page) { return page < z->pages && z->table[page].state == ST_DROPPED; }
 
 uint32_t xr_scan_begin(xr_store *z) { return (uint32_t)InterlockedIncrement(&z->scan); }
 
@@ -494,7 +514,7 @@ static int compact_one(xr_store *z, uint32_t ci)
         l = stripe_of(z, page);
         if (!xr_trylock_nested(l)) continue;
         e = &z->table[page];
-        if ((e->state == ST_ZSTD || e->state == ST_RAW) && e->u.o.block == src && e->u.o.slot == s) {
+        if ((is_object(e->state)) && e->u.o.block == src && e->u.o.slot == s) {
             /* Room elsewhere is certain: free_slots >= slots, and the class is locked. */
             if (!slot_alloc(z, ci, page, &nid, &ns)) xr_panic("compact", src, s);
             memcpy(slot_ptr(z, &z->blocks[nid], ns), slot_ptr(z, b, s), c->size);
@@ -595,6 +615,49 @@ int xr_create(xr_store **out, uint64_t pages, uint64_t limit_bytes, uint64_t res
     return XR_OK;
 }
 
+/* Try the dictionary on a page before anything relies on it. */
+static int dict_works(xr_worker *w, const ZSTD_CDict *c, const ZSTD_DDict *d, const uint8_t *dict, size_t n)
+{
+    size_t i, k;
+    for (i = 0; i < XR_PAGE; i++) w->page[i] = dict[(i * 7) % n];
+    if (ZSTD_isError(ZSTD_CCtx_refCDict(w->cctx, c))) return 0;
+    k = ZSTD_compress2(w->cctx, w->obj, XR_MAX_OBJ, w->page, XR_PAGE);
+    if (ZSTD_isError(k)) return 0;
+    memset(w->page, 0, XR_PAGE);
+    if (ZSTD_decompress_usingDDict(w->dctx, w->page, XR_PAGE, w->obj, k, d) != XR_PAGE) return 0;
+    for (i = 0; i < XR_PAGE; i++) if (w->page[i] != dict[(i * 7) % n]) return 0;
+    return 1;
+}
+
+int xr_set_dict(xr_store *z, int level, const void *dict, uint32_t n)
+{
+    ZSTD_compressionParameters cp = ZSTD_getCParams(level, XR_PAGE, n);
+    size_t cb = ZSTD_estimateCDictSize_advanced(n, cp, ZSTD_dlm_byRef), db = ZSTD_estimateDDictSize(n, ZSTD_dlm_byRef), copy = (n + 63) & ~63u;
+    const ZSTD_CDict *c;
+    const ZSTD_DDict *d;
+    xr_worker *w;
+    uint8_t *m;
+    int ok;
+    /* A raw buffer would be accepted as well, but bring next to nothing. */
+    if (z->cdict || n < 1024 || n > XR_MAX_DICT || ZSTD_getDictID_fromDict(dict, n) == 0) return XR_RANGE;
+    cb = (cb + 63) & ~(size_t)63;
+    m = (uint8_t *)xr_big_alloc(copy + cb + db);
+    if (!m) return XR_NOMEM;
+    memcpy(m, dict, n);
+    c = ZSTD_initStaticCDict(m + copy, cb, m, n, ZSTD_dlm_byRef, ZSTD_dct_fullDict, cp);
+    d = ZSTD_initStaticDDict(m + copy + cb, db, m, n, ZSTD_dlm_byRef, ZSTD_dct_fullDict);
+    w = xr_worker_create(level);
+    ok = c && d && w && dict_works(w, c, d, m, n);
+    if (w) xr_worker_destroy(w);
+    if (!ok) { xr_big_free(m, copy + cb + db); return XR_CORRUPT; }
+    z->dict_mem = m;
+    z->dict_bytes = copy + cb + db;
+    z->ddict = d;
+    MemoryBarrier();
+    z->cdict = c;
+    return XR_OK;
+}
+
 void xr_destroy(xr_store *z)
 {
     uint64_t i;
@@ -609,6 +672,7 @@ void xr_destroy(xr_store *z)
         memcpy(&z->reserve, mem, sizeof(void *));
         xr_block_free(mem);
     }
+    if (z->dict_mem) xr_big_free(z->dict_mem, z->dict_bytes);
     if (z->table) xr_big_free(z->table, z->table_bytes);
     xr_big_free(z, sizeof *z);
 }
@@ -620,6 +684,10 @@ xr_worker *xr_worker_create(int level)
     size_t r;
     if (!w) return NULL;
     w->cbytes = ZSTD_estimateCCtxSize_usingCParams(cp);
+    {   /* with a dictionary, zstd picks larger tables */
+        size_t n = ZSTD_estimateCCtxSize_usingCParams(ZSTD_getCParams(level, XR_PAGE, XR_MAX_DICT));
+        if (n > w->cbytes) w->cbytes = n;
+    }
     w->dbytes = ZSTD_estimateDCtxSize();
     w->cmem = xr_big_alloc(w->cbytes);
     w->dmem = xr_big_alloc(w->dbytes);
@@ -633,6 +701,7 @@ xr_worker *xr_worker_create(int level)
     if (ZSTD_isError(ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_format, ZSTD_f_zstd1_magicless)) ||
         ZSTD_isError(ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_contentSizeFlag, 0)) ||
         ZSTD_isError(ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_checksumFlag, 0)) ||
+        ZSTD_isError(ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_dictIDFlag, 0)) ||
         ZSTD_isError(ZSTD_DCtx_setParameter(w->dctx, ZSTD_d_format, ZSTD_f_zstd1_magicless)))
         goto fail;
     /* A context that is too small would silently store everything raw. */
@@ -659,8 +728,8 @@ int xr_test_flip(xr_store *z, uint64_t page, uint32_t bit)
     entry_t *e = &z->table[page];
     uint8_t *p;
     if (e->state == ST_FILL) { e->u.fill ^= 1ull << (bit % 64); return 1; }
-    if (e->state != ST_ZSTD && e->state != ST_RAW) return 0;
-    p = slot_ptr(z, &z->blocks[e->u.o.block], e->u.o.slot) + (e->state == ST_ZSTD ? HDR : 0);
+    if (!is_object(e->state)) return 0;
+    p = slot_ptr(z, &z->blocks[e->u.o.block], e->u.o.slot) + (e->state != ST_RAW ? HDR : 0);
     bit %= e->u.o.size * 8u;
     p[bit / 8] ^= (uint8_t)(1u << (bit % 8));
     return 1;
@@ -673,7 +742,7 @@ int xr_test_check(xr_store *z)
     uint32_t s;
     for (i = 0; i < z->pages; i++) {
         const entry_t *e = &z->table[i];
-        if (e->state != ST_ZSTD && e->state != ST_RAW) continue;
+        if (!is_object(e->state)) continue;
         live++;
         if (owner_get(z, &z->blocks[e->u.o.block], e->u.o.slot) != (uint32_t)i) return 0;
     }

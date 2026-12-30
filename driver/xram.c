@@ -183,6 +183,17 @@ static VOID process_service(PVOID ext, PVOID irp_)
     irp->IoStatus.Information = 0;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !a->store) { st = STATUS_INVALID_DEVICE_STATE; goto out; }
     if (!SeSinglePrivilegeCheck(may, irp->RequestorMode)) { st = STATUS_PRIVILEGE_NOT_HELD; goto out; }
+    if (r && sp->Parameters.DeviceIoControl.InputBufferLength == sizeof(xram_dict) &&
+        sp->Parameters.DeviceIoControl.OutputBufferLength == sizeof(xram_dict)) {
+        xram_dict *d = (xram_dict *)r;
+        if (d->magic != XRAM_DICT_MAGIC || d->bytes > XRAM_DICT_MAX) goto out;
+        KeWaitForSingleObject(&a->map_lock, Executive, KernelMode, FALSE, NULL);
+        d->result = (ULONG)xr_set_dict(a->store, 1, d->data, d->bytes);
+        KeReleaseMutex(&a->map_lock, FALSE);
+        irp->IoStatus.Information = sizeof *d;
+        st = STATUS_SUCCESS;
+        goto out;
+    }
     if (!r || sp->Parameters.DeviceIoControl.InputBufferLength != sizeof *r ||
         sp->Parameters.DeviceIoControl.OutputBufferLength != sizeof *r || r->magic != XRAM_RECLAIM_MAGIC ||
         r->op < XRAM_RECLAIM_BEGIN || r->op > XRAM_RECLAIM_RELEASE) goto out;
@@ -211,6 +222,7 @@ static int released_read(adapter *a, uint64_t lba, uint32_t count, uint32_t firs
     int used;
     if (first > 0 && last < count - 1) { InterlockedIncrement64(&g_reads[0]); return 1; }
     used = reclaim_in_use(lba + (first ? last : first));
+    if (used == 0 && !first && last && last == count - 1) used = reclaim_in_use(lba + last);
     InterlockedIncrement64(&g_reads[used == 0 ? 1 : used == 1 ? 2 : 3]);
     if (used == 0) return 1;
     {

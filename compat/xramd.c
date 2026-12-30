@@ -10,12 +10,19 @@
  * paged out: the data is in physical pages that Windows cannot page (AWE), the
  * rest is locked, and all of it is allocated before the disk appears.
  *
+ * It runs as two processes. The engine only answers requests: after its start
+ * it makes no calls that could load, allocate, log or start threads, as each of
+ * those can wait for a paged-out page while holding a lock that the engine
+ * needs. The manager does everything else.
+ *
  * iSCSI: RFC 7143, one session with one connection, error recovery level 0. */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <mswsock.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include "../tools/swap.h"
+#include "../tools/dict.h"
 #include "kdump.h"
 #include <winioctl.h>
 #define ISDSC_STATUS ULONG          /* missing from the SDK header */
@@ -27,6 +34,7 @@
 #define IQN_W L"iqn.2026-01.io.github.lucabonaldoit:xram"
 #define PORT 3260
 #define SLOTS 64u
+#define WINDOW 16u                  /* requests Windows may have open; each needs network buffers */
 #define XFER (1u << 20)             /* largest request */
 #define SEG (256u << 10)            /* largest data segment, and burst */
 #define MAX_UNMAP_BLOCKS 65536u
@@ -55,11 +63,27 @@ void *xr_big_alloc(size_t n)
 void xr_big_free(void *p, size_t n) { (void)n; VirtualFree(p, 0, MEM_RELEASE); }    /* only at exit */
 
 /* As in the driver, only the maintenance thread takes memory from Windows. */
+/* Windows promises programs no more memory than RAM and pagefile together, and
+ * memory held here counts as well. If it takes the last of that, Windows' own
+ * network code gets none, and then loses requests. */
+#define LEAVE_COMMIT (384u << 20)
+#define LEAVE_COMMIT_CLOSING (128u << 20)   /* while a program is being closed: that takes some writes */
+static volatile LONG g_closing;
+static int commit_left(void)
+{
+    static ULONGLONG checked;
+    static int ok = 1;
+    MEMORYSTATUSEX m = { sizeof m };
+    ULONGLONG now = GetTickCount64();
+    if (now - checked >= 10 && GlobalMemoryStatusEx(&m)) { ok = m.ullAvailPageFile > (g_closing ? LEAVE_COMMIT_CLOSING : LEAVE_COMMIT); checked = now; }
+    return ok;
+}
+
 void *xr_block_alloc(void)
 {
     ULONG_PTR n = 16;
     uint32_t i;
-    if (!t_may_allocate) return NULL;
+    if (!t_may_allocate || !commit_left()) return NULL;
     AcquireSRWLockExclusive(&g_window_lock);
     i = g_window_n ? g_window_free[--g_window_n] : 0xFFFFFFFF;
     ReleaseSRWLockExclusive(&g_window_lock);
@@ -112,11 +136,13 @@ static void lock_everything(void)
 typedef struct slot {
     struct slot *next;
     uint8_t bhs[48];
+    LONG session;                   /* that it belongs to */
     uint32_t itt, edtl, got;        /* data expected, data received */
     uint32_t r2t_sn, asked;         /* asked: end of what was solicited */
     uint32_t reply;                 /* bytes to send back */
     uint32_t done;                  /* pages already written */
     ULONGLONG since;                /* when memory first ran out */
+    ULONGLONG checking;             /* since when released pages are being checked */
     uint8_t status, sense[18];
     uint8_t *data;
 } slot;
@@ -131,17 +157,67 @@ static SOCKET g_s = INVALID_SOCKET;
 static uint32_t g_stat_sn, g_exp_cmd;
 static volatile LONG g_inflight, g_generation;
 static uint32_t g_peer_seg = 8192;
-static volatile LONG64 g_gaps;
+
+/* Memory shared by the two processes. The manager sets op and signals request;
+ * the engine does it, clears op and signals done. */
+enum { OP_BEGIN = 1, OP_DROP, OP_DICT };
+typedef struct {
+    xr_stats stats;                 /* copied by the engine several times a second */
+    volatile LONG64 gaps, net_retries;
+    volatile ULONGLONG early_avail; /* free RAM when memory was found nearly full */
+    volatile ULONGLONG least_commit;    /* least that Windows had left to promise */
+    volatile LONG net_error, sessions, bad_request;
+    volatile LONG op;
+    uint32_t scan;
+    uint64_t dropped;
+    uint32_t dict_bytes, dict_result;
+    uint8_t dict[XRAM_DICT_MAX];
+    volatile LONG check;            /* CHECK_ below: were these released pages in use? */
+    uint64_t check_lba;
+    uint32_t check_bits[XFER / XR_PAGE / 32];
+    volatile LONG64 checked;
+    uint32_t free_map[1];           /* one bit per page of the disk */
+} shared;
+static shared *g_shared;
+static HANDLE g_request, g_done, g_check;
+enum { CHECK_NONE, CHECK_FILLING, CHECK_ASKED, CHECK_FREE, CHECK_IN_USE };
+#define CHECK_MS 10000
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static uint64_t be64(const uint8_t *p) { return (uint64_t)be32(p) << 32 | be32(p + 4); }
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+/* With memory full, Windows can fail to send or receive for lack of buffers.
+ * That passes; losing the connection would not. */
+static int no_buffers(void)
+{
+    int e = WSAGetLastError();
+    if (e != WSAENOBUFS && e != WSA_NOT_ENOUGH_MEMORY) { g_shared->net_error = e; return 0; }
+    InterlockedIncrement64(&g_shared->net_retries);
+    Sleep(1);
+    return 1;
+}
+
+static slot *g_by_itt[SLOTS];           /* commands still receiving data */
+static void slot_free_(slot *c);
+
+/* Afterwards no request received so far will still change anything. */
+static void cancel_all(void)
+{
+    int i;
+    EnterCriticalSection(&g_send);
+    g_generation++;
+    LeaveCriticalSection(&g_send);
+    for (i = 0; i < SLOTS; i++) if (g_by_itt[i]) { slot *c = g_by_itt[i]; g_by_itt[i] = NULL; InterlockedDecrement(&g_inflight); slot_free_(c); }
+    while (g_inflight) Sleep(1);
+}
 
 static int recv_all(SOCKET s, void *p, uint32_t n)
 {
     char *c = (char *)p;
     while (n) {
         int r = recv(s, c, (int)n, 0);
+        if (r < 0 && no_buffers()) continue;
         if (r <= 0) return 0;
         c += r; n -= r;
     }
@@ -158,7 +234,8 @@ static int send_pdu(uint8_t *h, const void *data, uint32_t n)
     b[0].buf = (char *)h; b[0].len = 48;
     if (n) { b[k].buf = (char *)data; b[k++].len = n; }
     if (n & 3) { b[k].buf = zero; b[k++].len = 4 - (n & 3); }
-    return WSASend(g_s, b, k, &sent, 0, NULL, NULL) == 0 && sent == want;
+    while (WSASend(g_s, b, k, &sent, 0, NULL, NULL)) if (!no_buffers()) return 0;
+    return sent == want;
 }
 
 static void put_sn(uint8_t *h, int advance)
@@ -166,7 +243,7 @@ static void put_sn(uint8_t *h, int advance)
     put32(h + 24, g_stat_sn);
     if (advance) g_stat_sn++;
     put32(h + 28, g_exp_cmd);
-    put32(h + 32, g_exp_cmd + SLOTS - 1 - (uint32_t)g_inflight);
+    put32(h + 32, g_exp_cmd + WINDOW - 1 - min(WINDOW, (uint32_t)g_inflight));
 }
 
 static void fail_cmd(slot *c, uint8_t key, uint8_t asc, uint8_t ascq)
@@ -193,6 +270,7 @@ static void finish(slot *c)
     uint8_t residual = moved < c->edtl ? 2 : 0;
     EnterCriticalSection(&g_send);
     InterlockedDecrement(&g_inflight);
+    if (c->session != g_generation) goto out;       /* that connection is gone */
     while (c->status == 0 && off < c->reply) {
         uint32_t n = min(c->reply - off, min(g_peer_seg, SEG));
         int last = off + n == c->reply;
@@ -221,6 +299,7 @@ static void finish(slot *c)
         memcpy(s + 2, c->sense, 18);
         send_pdu(h, s, c->status ? 20 : 0);
     }
+out:
     LeaveCriticalSection(&g_send);
     slot_free_(c);
 }
@@ -252,6 +331,32 @@ static void inquiry(slot *c, const uint8_t *cdb)
 }
 
 /* Returns 0 if the command has to wait for memory. */
+/* A released page was read. That is harmless if nobody wants its contents: the
+ * manager finds out from a new dump, while the request waits. */
+static int check_released(slot *c, uint64_t lba, uint32_t n)
+{
+    ULONGLONG now = GetTickCount64();
+    LONG r;
+    uint32_t i;
+    if (!c->checking) {
+        if (InterlockedCompareExchange(&g_shared->check, CHECK_FILLING, CHECK_NONE) != CHECK_NONE) return -1;
+        memset(g_shared->check_bits, 0, sizeof g_shared->check_bits);
+        for (i = 0; i < n; i++) if (xr_is_dropped(g.store, lba + i)) g_shared->check_bits[i / 32] |= 1u << (i % 32);
+        g_shared->check_lba = lba;
+        c->checking = now;
+        InterlockedExchange(&g_shared->check, CHECK_ASKED);
+        SetEvent(g_check);
+        return -1;
+    }
+    r = g_shared->check;
+    if (r == CHECK_ASKED && now - c->checking < CHECK_MS) return -1;
+    InterlockedExchange(&g_shared->check, CHECK_NONE);
+    c->checking = 0;
+    if (r != CHECK_FREE) return 0;
+    InterlockedIncrement64(&g_shared->checked);
+    return 1;
+}
+
 static int read_write(slot *c, xr_worker *w, uint64_t lba, uint32_t n, int write)
 {
     uint32_t i, first = 0xFFFFFFFF, last = 0;
@@ -275,8 +380,12 @@ static int read_write(slot *c, xr_worker *w, uint64_t lba, uint32_t n, int write
     /* Windows reads nearby pages together and ignores the gaps between them,
      * but a request never begins or ends with a gap. */
     if (first != 0xFFFFFFFF) {
-        if (first > 0 && last < n - 1) InterlockedIncrement64(&g_gaps);
-        else { xr_count_lost(g.store); fail_cmd(c, 3, 0x11, 0); return 1; }
+        if (first > 0 && last < n - 1) InterlockedIncrement64(&g_shared->gaps);
+        else {
+            int ok = check_released(c, lba, n);
+            if (ok < 0) { c->done = 0; return 0; }
+            if (!ok) { xr_count_lost(g.store); fail_cmd(c, 3, 0x11, 0); return 1; }
+        }
     }
     if (write) SetEvent(g_maint);
     else c->reply = n * XR_PAGE;
@@ -321,6 +430,11 @@ static DWORD WINAPI worker(void *arg)
         g_head = c->next;
         if (!g_head) g_tail = NULL;
         LeaveCriticalSection(&g_q);
+        if (c->session != g_generation) {
+            if (c->checking) InterlockedExchange(&g_shared->check, CHECK_NONE);
+            finish(c);
+            continue;
+        }
         if (execute(c, w)) { finish(c); continue; }
         SetEvent(g_maint);
         Sleep(20);
@@ -343,8 +457,33 @@ static void queue(slot *c)
     WakeConditionVariable(&g_cv);
 }
 
+/* Windows' iSCSI driver does not survive memory running out completely: it
+ * loses its connection, and needs paged-out data to connect again. So memory
+ * counts as full a little earlier here: when little is free, the store already
+ * holds a large part of RAM, and what arrives hardly compresses. Data that
+ * compresses 2.5:1 or better cannot fill that part, as the disk is no larger
+ * than RAM. */
+static int nearly_full(const xr_stats *st, ULONGLONG now)
+{
+    static int64_t stored0, mem0;
+    static ULONGLONG t0, since;
+    static int poor;
+    MEMORYSTATUSEX m = { sizeof m };
+    int64_t stored = (st->pages_zstd + st->pages_raw + st->pages_fill) * XR_PAGE, mem = st->mem_bytes - st->reserve_bytes;
+    if (stored - stored0 > (32 << 20) || now - t0 > 1000) {
+        if (stored - stored0 > (4 << 20)) poor = mem - mem0 > (stored - stored0) / 4 * 3;
+        stored0 = stored; mem0 = mem; t0 = now;
+    }
+    if (!GlobalMemoryStatusEx(&m)) return 0;
+    if (!poor || (uint64_t)mem < m.ullTotalPhys / 5 * 2 || m.ullAvailPhys > m.ullTotalPhys / 12) { since = 0; return 0; }
+    if (!since) since = now;
+    g_shared->early_avail = m.ullAvailPhys;
+    return now - since >= 100;
+}
+
 /* The same policy as maint_main in driver/xram.c, which explains it. */
-#define STASH 1024
+#define RESERVE (128 << 20)
+#define STASH 3072                  /* 192 MB: the network path needs memory too */
 static DWORD WINAPI maintenance(void *arg)
 {
     static void *stash[STASH];
@@ -360,19 +499,26 @@ static DWORD WINAPI maintenance(void *arg)
         int alarm;
         WaitForSingleObject(g_maint, 50);
         alarm = WaitForSingleObject(g_full, 0) == WAIT_OBJECT_0;
+        g_closing = alarm;
         QueryMemoryResourceNotification(g_low, &low);
-        if (alarm && n) {
-            for (i = 0; i < 64 && n; i++) xr_block_free(stash[--n]);
-            full = 0;
-        } else {
+        if (alarm && n) for (i = 0; i < 256 && n; i++) xr_block_free(stash[--n]);
+        {
             full = xr_refill(g.store);
             for (i = 0; full && !alarm && !low && i < 64 && n < STASH; i++) if ((stash[n] = xr_block_alloc()) != NULL) n++; else break;
         }
         now = GetTickCount64();
+        {
+            MEMORYSTATUSEX m = { sizeof m };
+            if (GlobalMemoryStatusEx(&m) && (!g_shared->least_commit || m.ullAvailPageFile < g_shared->least_commit)) g_shared->least_commit = m.ullAvailPageFile;
+        }
         xr_get_stats(g.store, &st);
         gain = (st.pages_zstd + st.pages_raw + st.pages_fill) * XR_PAGE - (st.mem_bytes - st.reserve_bytes);
-        if (full || st.reserve_bytes > (32 << 20) || !dry || gain > base + (4 << 20)) { dry = now; base = gain; }
-        else if (now - dry > 1000) SetEvent(g_full);
+        if (full || st.reserve_bytes > RESERVE / 4 * 3 || !dry || gain > base + (4 << 20)) { dry = now; base = gain; }
+        else if (now - dry > 200) SetEvent(g_full);
+        if (nearly_full(&st, now) && !alarm) SetEvent(g_full);
+        st.reserve_bytes += (int64_t)n * XR_BLOCK;      /* held, but free to use */
+        st.mem_bytes += (int64_t)n * XR_BLOCK;
+        g_shared->stats = st;
         if (now < next) continue;
         if (st.mem_bytes - st.reserve_bytes > st.compr_bytes + st.compr_bytes / 4 + (16 << 20)) { xr_compact(g.store); next = now + 250; }
     }
@@ -458,13 +604,13 @@ static int login(SOCKET s)
 /* Only Windows' own driver may see the contents of memory: the other end of
  * the connection has to belong to the kernel (process 4). Discovery comes from
  * the iSCSI service and gives nothing away but the name. */
-static DWORD peer_process(SOCKET s)
+#define TCP_TABLE_BYTES (1u << 20)
+static DWORD peer_process(SOCKET s, BYTE *buf)
 {
     struct sockaddr_in a, b;
     int la = sizeof a, lb = sizeof b;
-    static BYTE buf[1 << 20];
     MIB_TCPTABLE_OWNER_PID *t = (MIB_TCPTABLE_OWNER_PID *)buf;
-    DWORD n = sizeof buf, i;
+    DWORD n = TCP_TABLE_BYTES, i;
     if (getpeername(s, (struct sockaddr *)&a, &la) || getsockname(s, (struct sockaddr *)&b, &lb)) return 0;
     if (GetExtendedTcpTable(t, &n, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)) return 0;
     for (i = 0; i < t->dwNumEntries; i++)
@@ -473,13 +619,21 @@ static DWORD peer_process(SOCKET s)
     return 0;
 }
 
+static int receiving(void) { int i, n = 0; for (i = 0; i < SLOTS; i++) n += g_by_itt[i] != NULL; return n; }
+
 static void serve(SOCKET s)
 {
     static uint8_t text[8192];
-    static slot *by_itt[SLOTS];     /* commands still receiving data */
-    int mode = login(s), i;
-    memset(by_itt, 0, sizeof by_itt);
-    if (!mode || (mode == 1 && peer_process(s) != 4)) return;
+    static BYTE table[TCP_TABLE_BYTES];
+    slot **by_itt = g_by_itt;
+    int mode, i;
+    DWORD limit = 5000;
+    cancel_all();
+    /* Nobody else may keep the only connection busy. */
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit);
+    mode = login(s);
+    if (!mode || (mode == 1 && peer_process(s, table) != 4)) return;
+    if (mode == 1) { limit = 0; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit); InterlockedIncrement(&g_shared->sessions); }
     for (;;) {
         uint8_t q[48], h[48] = { 0 };
         uint32_t n;
@@ -500,8 +654,11 @@ static void serve(SOCKET s)
             c->itt = be32(q + 16);
             c->edtl = be32(q + 20);
             c->got = c->asked = c->r2t_sn = c->reply = c->done = 0;
-            c->since = 0;
+            c->since = c->checking = 0;
             c->status = 0;
+            c->session = g_generation;
+            for (i = 0; by_itt[i]; i++) {}
+            by_itt[i] = c;
             EnterCriticalSection(&g_send);
             if (!(q[0] & 0x40)) g_exp_cmd++;
             InterlockedIncrement(&g_inflight);
@@ -509,9 +666,7 @@ static void serve(SOCKET s)
             if (c->edtl > XFER || n > c->edtl) return;
             if (n && !recv_all(s, c->data, (n + 3) & ~3u)) return;
             c->got = n;
-            if (!(q[1] & 0x20) || c->got == c->edtl) { queue(c); break; }
-            for (i = 0; by_itt[i]; i++) {}
-            by_itt[i] = c;
+            if (!(q[1] & 0x20) || c->got == c->edtl) { by_itt[i] = NULL; queue(c); break; }
             if (q[1] & 0x80) { if (!solicit(c)) return; }    /* no unsolicited data follows */
             break;
         case 0x05:                          /* data for a write */
@@ -552,7 +707,11 @@ static void serve(SOCKET s)
             LeaveCriticalSection(&g_send);
             break;
         }
-        case 0x02:                          /* abort or reset: everything finishes anyway */
+        case 0x02:                          /* abort or reset */
+            if ((q[1] & 0x7F) != 1) { cancel_all(); }
+            else for (i = 0; i < SLOTS; i++) if (by_itt[i] && by_itt[i]->itt == be32(q + 20)) { c = by_itt[i]; by_itt[i] = NULL; InterlockedDecrement(&g_inflight); slot_free_(c); }
+            while (g_inflight > receiving()) Sleep(1);      /* nothing old may be written later */
+            /* fall through */
         case 0x06:                          /* logout */
             EnterCriticalSection(&g_send);
             if (!(q[0] & 0x40)) g_exp_cmd++;
@@ -564,7 +723,7 @@ static void serve(SOCKET s)
             if ((q[0] & 0x3F) == 6) return;
             break;
         default:
-            say(L"error: unexpected iSCSI request 0x%02X", q[0]);
+            g_shared->bad_request = q[0];
             return;
         }
     }
@@ -598,26 +757,56 @@ static uint64_t volume_start(HANDLE v)
     return DeviceIoControl(v, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &e, sizeof e, &n, NULL) && e.NumberOfDiskExtents == 1 ? e.Extents[0].StartingOffset.QuadPart / XR_PAGE : 0;
 }
 
+static int ask_engine(LONG op)
+{
+    g_shared->op = op;
+    SetEvent(g_request);
+    return WaitForSingleObject(g_done, 60000) == WAIT_OBJECT_0;
+}
+
 static int release_freed(HANDLE vol, uint64_t start, BYTE *buf, const wchar_t *file, int say_it)
 {
     static xram_run run[XRAM_MAX_RUNS];
     kd_result r = { 0 };
-    uint32_t scan = xr_scan_begin(g.store);     /* before anything is looked at */
-    unsigned runs = pagefile_runs(vol, start, buf, run, XRAM_MAX_RUNS), i;
-    uint64_t k, dropped = 0;
+    unsigned runs, i;
+    uint64_t k;
+    if (!ask_engine(OP_BEGIN)) return 0;        /* before anything is looked at */
+    runs = pagefile_runs(vol, start, buf, run, XRAM_MAX_RUNS);
     if (!runs || !kd_read_maps(file, L"\\pagefile.sys", &r)) {
         if (say_it) { stamp(); say(L"Freed pages were not released: %hs.", runs ? r.error : "pagefile not found on the volume"); }
         return 0;
     }
+    memset(g_shared->free_map, 0, (size_t)(g.pages / 8 + 4));
     for (i = 0; i < runs; i++)
         for (k = 0; k < run[i].count && run[i].file_page + k < r.size; k++) {
-            uint64_t p = run[i].file_page + k;
-            if (!(r.map[p / 32] >> (p % 32) & 1)) dropped += xr_drop(g.store, scan, run[i].disk_page + k);
+            uint64_t p = run[i].file_page + k, d = run[i].disk_page + k;
+            if (d < g.pages && !(r.map[p / 32] >> (p % 32) & 1)) g_shared->free_map[d / 32] |= 1u << (d % 32);
         }
     VirtualFree(r.map, 0, MEM_RELEASE);
-    SetEvent(g_maint);
-    if (say_it) { stamp(); say(L"Released %llu MB of freed pages (dump of %llu MB in %.0f ms).", dropped >> 8, r.dump_bytes >> 20, r.dump_ms); }
+    if (!ask_engine(OP_DROP)) return 0;
+    if (say_it) { stamp(); say(L"Released %llu MB of freed pages (dump of %llu MB in %.0f ms).", g_shared->dropped >> 8, r.dump_bytes >> 20, r.dump_ms); }
     return 1;
+}
+
+static void answer_check(HANDLE vol, uint64_t start, BYTE *buf, const wchar_t *file)
+{
+    static xram_run run[XRAM_MAX_RUNS];
+    kd_result r = { 0 };
+    unsigned runs = pagefile_runs(vol, start, buf, run, XRAM_MAX_RUNS), i;
+    uint64_t k;
+    int used = 0;
+    if (g_shared->check != CHECK_ASKED) return;
+    if (!runs || !kd_read_maps(file, L"\\pagefile.sys", &r)) { SetEvent(g_check); Sleep(200); return; }  /* again, until the engine gives up */
+    for (i = 0; i < runs; i++)
+        for (k = 0; k < XFER / XR_PAGE; k++) {
+            uint64_t d = g_shared->check_lba + k, p = run[i].file_page + (d - run[i].disk_page);
+            if (!(g_shared->check_bits[k / 32] >> (k % 32) & 1) || d < run[i].disk_page || d >= run[i].disk_page + run[i].count) continue;
+            if (p < r.size && (r.map[p / 32] >> (p % 32) & 1)) used++;
+        }
+    VirtualFree(r.map, 0, MEM_RELEASE);
+    InterlockedCompareExchange(&g_shared->check, used ? CHECK_IN_USE : CHECK_FREE, CHECK_ASKED);
+    stamp();
+    say(L"Windows read released pages at %llu; in use: %d.", g_shared->check_lba, used);
 }
 
 static DWORD WINAPI reclaimer(void *arg)
@@ -627,7 +816,8 @@ static DWORD WINAPI reclaimer(void *arg)
     BYTE *buf = (BYTE *)VirtualAlloc(NULL, LAYOUT_BUF, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     uint64_t start;
     DWORD wait = 2000;
-    int disk = find_disk(), fails = 0;
+    int disk = find_disk(), fails = 0, gone = 0, taught = 0;
+    ULONGLONG begun = GetTickCount64();
     (void)arg;
     if (disk < 0 || !find_volume(disk, vol, MAX_PATH)) return 1;
     v = CreateFileW(vol, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -635,40 +825,47 @@ static DWORD WINAPI reclaimer(void *arg)
     GetModuleFileNameW(NULL, file, MAX_PATH);
     wcscpy(wcsrchr(file, L'\\') + 1, L"xramd.dmp");
     if (!buf || !start || !enable_privilege(L"SeDebugPrivilege")) { fail(L"Freed pages will not be released"); return 1; }
-    while (WaitForSingleObject(g_stop, wait) == WAIT_TIMEOUT) {
+    for (;;) {
         MEMORYSTATUSEX m = { sizeof m };
         xr_stats s;
-        uint64_t used = pagefile_in_use(), kept, back;
+        uint64_t used, kept, back;
+        if (WaitForSingleObject(g_check, wait) == WAIT_OBJECT_0) { answer_check(v, start, buf, file); continue; }
+        if (!taught && GetTickCount64() - begun > 45000) {
+            taught = 1;
+            g_shared->dict_bytes = (uint32_t)dict_make(g_shared->dict, XRAM_DICT_MAX);
+            stamp();
+            if (!g_shared->dict_bytes || !ask_engine(OP_DICT)) say(L"No dictionary: not enough to learn from.");
+            else say(g_shared->dict_result == XR_OK ? L"Compressing with a dictionary of %u KB from now on." : L"The dictionary of %u KB was refused (%u).", g_shared->dict_bytes >> 10, g_shared->dict_result);
+        }
+        if (gone) continue;
+        used = pagefile_in_use();
         wait = 2000;
-        xr_get_stats(g.store, &s);
+        s = g_shared->stats;
         kept = s.pages_zstd + s.pages_raw;
-        if (s.err_dropped) { stamp(); say(L"error: Windows read %lld pages after they were released. Restart Windows. Freed pages are no longer released.", s.err_dropped); return 1; }
+        if (s.err_dropped) { stamp(); say(L"error: Windows read %lld pages after they were released. Restart Windows. Freed pages are no longer released.", s.err_dropped); gone = 1; continue; }
         if (!kept || used >= kept) continue;
         GlobalMemoryStatusEx(&m);
         back = (kept - used) * ((s.mem_bytes - s.reserve_bytes) / kept);    /* roughly what would be freed */
         if (back < m.ullTotalPhys / 16 || m.ullAvailPhys < (400 << 20)) continue;
         if (release_freed(v, start, buf, file, 1)) { fails = 0; wait = 5000; }
-        else if (++fails == 5) return 1;
+        else if (++fails == 5) gone = 1;
         else wait = 15000;
     }
-    return 0;
 }
 
 /* ---- start --------------------------------------------------------------- */
 
-static DWORD WINAPI listener(void *arg)
+/* Short of memory, Windows' iSCSI driver can fail to send a request, and tries
+ * again when it times out: after a minute, unless told otherwise. Dropping the
+ * connection instead is no way out, as connecting again needs paged-out data.
+ * Takes effect when Windows starts. */
+#define IO_TIMEOUT 6
+static void set_windows_options(void)
 {
-    SOCKET l = (SOCKET)arg;
-    BOOL on = TRUE;
-    for (;;) {
-        SOCKET s = accept(l, NULL, NULL);
-        int big = 1 << 20;
-        if (s == INVALID_SOCKET) continue;
-        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&on, sizeof on);
-        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&big, sizeof big);
-        serve(s);
-        closesocket(s);
-    }
+    DWORD t = IO_TIMEOUT, on = 1;
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\iScsiPrt\\Parameters", L"IoTimeoutValue", REG_DWORD, &t, sizeof t);
+    /* Keeps the code of Windows' drivers, network included, in RAM. */
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"DisablePagingExecutive", REG_DWORD, &on, sizeof on);
 }
 
 /* Tell Windows' iSCSI driver to use this program as a disk. */
@@ -696,37 +893,125 @@ static int connect_disk(void)
 
 static void print_status(void)
 {
-    xr_stats s;
-    xr_get_stats(g.store, &s);
-    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, errors: memory %lld, corrupt %lld, released too early %lld",
-        (s.pages_zstd + s.pages_raw + s.pages_fill) >> 8, (s.mem_bytes - s.reserve_bytes) >> 20, s.pages_raw >> 8, s.dropped >> 8, g_gaps, s.err_nomem, s.err_corrupt, s.err_dropped);
+    xr_stats s = g_shared->stats;
+    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, early alarm at %llu MB, least commit left %llu MB",
+        (s.pages_zstd + s.pages_raw + s.pages_fill) >> 8, (s.mem_bytes - s.reserve_bytes) >> 20, s.pages_raw >> 8, s.dropped >> 8, g_shared->gaps, g_shared->checked, s.err_nomem, s.err_corrupt, s.err_dropped,
+        g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
 }
 
 static DWORD WINAPI reporter(void *arg)
 {
     int64_t last = -1;
     (void)arg;
-    for (;; Sleep(3000)) { xr_stats s; xr_get_stats(g.store, &s); if (s.stores != last) print_status(); last = s.stores; }
+    for (;; Sleep(3000)) { if (g_shared->stats.stores != last) print_status(); last = g_shared->stats.stores; }
 }
 
-int main(int argc, char **argv)
+/* ---- the engine process --------------------------------------------------- */
+
+/* Opening a socket can wait for a paged-out page, so spare ones are opened in
+ * advance, and replaced by a thread on which nothing depends. */
+#define SPARES 16
+typedef struct { SOCKET s; OVERLAPPED ov; char addr[64]; volatile LONG used; } spare;     /* used: 1 to be closed, 2 closed */
+static spare g_spare[SPARES];
+static SOCKET g_listen;
+static LPFN_ACCEPTEX g_accept;
+static HANDLE g_accepted, g_respare;
+
+static int open_spare(spare *p)
+{
+    BOOL on = TRUE;
+    int big = 1 << 20;
+    DWORD n;
+    p->s = WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (p->s == INVALID_SOCKET) return 0;
+    setsockopt(p->s, IPPROTO_TCP, TCP_NODELAY, (char *)&on, sizeof on);
+    setsockopt(p->s, SOL_SOCKET, SO_RCVBUF, (char *)&big, sizeof big);
+    memset(&p->ov, 0, sizeof p->ov);
+    p->ov.hEvent = g_accepted;
+    if (!g_accept(g_listen, p->s, p->addr, 0, 32, 32, &n, &p->ov) && WSAGetLastError() != ERROR_IO_PENDING) { closesocket(p->s); return 0; }
+    InterlockedExchange(&p->used, 0);
+    return 1;
+}
+
+static DWORD WINAPI spares(void *arg)
+{
+    int i;
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(g_respare, 1000);
+        for (i = 0; i < SPARES; i++) {
+            if (!g_spare[i].used) continue;
+            if (g_spare[i].used == 1) { g_spare[i].used = 2; closesocket(g_spare[i].s); }
+            open_spare(&g_spare[i]);
+        }
+    }
+}
+
+/* Every call into Windows uses objects of this process that Windows keeps in
+ * pageable memory: handles, the access token, sockets. Nothing can lock those,
+ * but what is used all the time is not paged out. Memory can fill within
+ * seconds, so this goes on all the time. It must do nothing that could wait. */
+static DWORD WINAPI keep_warm(void *arg)
+{
+    ULONG_PTR one, frame;
+    u_long n;
+    (void)arg;
+    for (;;) {
+        Sleep(20);
+        WakeAllConditionVariable(&g_cv);        /* the workers, and what waking them takes */
+        SetEvent(g_maint);
+        one = 1;
+        if (AllocateUserPhysicalPages(GetCurrentProcess(), &one, &frame) && one) FreeUserPhysicalPages(GetCurrentProcess(), &one, &frame);
+        ioctlsocket(g_s, FIONREAD, &n);
+    }
+}
+
+static DWORD WINAPI listener(void *arg)
+{
+    int i;
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(g_accepted, 100);
+        for (i = 0; i < SPARES; i++) {
+            spare *p = &g_spare[i];
+            if (p->used || !HasOverlappedIoCompleted(&p->ov)) continue;
+            if (p->ov.Internal == 0 && !setsockopt(p->s, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&g_listen, sizeof g_listen)) serve(p->s);
+            InterlockedExchange(&p->used, 1);
+            SetEvent(g_respare);
+        }
+    }
+}
+
+static void open_port(void)
 {
     WSADATA wd;
-    SOCKET l;
     struct sockaddr_in a = { 0 };
-    SYSTEM_INFO si;
+    GUID id = WSAID_ACCEPTEX;
     BOOL on = TRUE;
-    uint64_t mb = argc > 1 ? strtoull(argv[1], NULL, 10) : 0;
+    DWORD n;
+    int i;
+    if (WSAStartup(MAKEWORD(2, 2), &wd)) die(L"start networking");
+    g_listen = WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    setsockopt(g_listen, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&on, sizeof on);
+    if (bind(g_listen, (struct sockaddr *)&a, sizeof a) || listen(g_listen, 4)) die(L"listen on 127.0.0.1:3260");
+    if (WSAIoctl(g_listen, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof id, &g_accept, sizeof g_accept, &n, NULL, NULL)) die(L"set up networking");
+    g_accepted = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_respare = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (i = 0; i < SPARES; i++) if (!open_spare(&g_spare[i])) die(L"open sockets");
+}
+
+static int engine(void)
+{
+    SYSTEM_INFO si;
     uint32_t i;
     uint8_t *buf;
-    static char out[1 << 16];
-    setvbuf(stdout, out, _IOFBF, sizeof out);
-    if (mb < 64) { printf("usage: xramd <disk size in MB> [no-swap]\n"); return 2; }
-    if (!enable_privilege(L"SeLockMemoryPrivilege") || !enable_privilege(L"SeIncreaseBasePriorityPrivilege")) die(L"privileges (run as SYSTEM)");
-    g.pages = mb << 8;
+    if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), 96 << 20, 256 << 20, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) die(L"reserve working set");
     memory_init(g.pages);
     t_may_allocate = 1;
-    if (xr_create(&g.store, g.pages, 0, 64 << 20) != XR_OK) die(L"allocate the store");
+    if (xr_create(&g.store, g.pages, 0, RESERVE) != XR_OK) die(L"allocate the store");
     t_may_allocate = 0;
     buf = (uint8_t *)xr_big_alloc((size_t)SLOTS * XFER);
     if (!buf) die(L"allocate buffers");
@@ -736,11 +1021,8 @@ int main(int argc, char **argv)
     InitializeConditionVariable(&g_cv);
     InitializeConditionVariable(&g_free_cv);
     g_maint = CreateEventW(NULL, FALSE, FALSE, NULL);
-    g_full = CreateEventW(NULL, TRUE, FALSE, NULL);
-    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
     GetSystemInfo(&si);
-    if (!guard_init(g_stop, g_full, 96 << 20)) die(L"start the out-of-memory guard");
     /* The stacks of threads at real-time priority are not paged out. */
     if (!SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS)) die(L"set priority");
     for (i = 0; i < si.dwNumberOfProcessors; i++) {
@@ -749,19 +1031,85 @@ int main(int argc, char **argv)
         if (!t) die(L"start workers");
         SetThreadPriority(t, THREAD_PRIORITY_LOWEST);
     }
-    if (WSAStartup(MAKEWORD(2, 2), &wd)) die(L"start networking");
-    l = socket(AF_INET, SOCK_STREAM, 0);
-    a.sin_family = AF_INET;
-    a.sin_port = htons(PORT);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    setsockopt(l, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&on, sizeof on);
-    if (bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 4)) die(L"listen on 127.0.0.1:3260");
-    if (!CreateThread(NULL, 0, maintenance, NULL, 0, NULL) || !CreateThread(NULL, 0, listener, (void *)l, 0, NULL) || !CreateThread(NULL, 0, reporter, NULL, 0, NULL)) die(L"start threads");
+    open_port();
+    if (!CreateThread(NULL, 0, maintenance, NULL, 0, NULL) || !CreateThread(NULL, 0, listener, NULL, 0, NULL) || !CreateThread(NULL, 0, spares, NULL, 0, NULL) || !CreateThread(NULL, 0, keep_warm, NULL, 0, NULL)) die(L"start threads");
+    VirtualLock(g_shared, sizeof *g_shared + (size_t)(g.pages / 8));
     lock_everything();
+    SetEvent(g_done);
+    for (;;) {
+        uint64_t p, n = 0;
+        WaitForSingleObject(g_request, INFINITE);
+        if (g_shared->op == OP_BEGIN) g_shared->scan = xr_scan_begin(g.store);
+        if (g_shared->op == OP_DROP) {
+            for (p = 0; p < g.pages; p++) if (g_shared->free_map[p / 32] >> (p % 32) & 1) n += xr_drop(g.store, g_shared->scan, p);
+            g_shared->dropped = n;
+            SetEvent(g_maint);
+        }
+        if (g_shared->op == OP_DICT) g_shared->dict_result = xr_set_dict(g.store, 1, g_shared->dict, g_shared->dict_bytes);
+        g_shared->op = 0;
+        SetEvent(g_done);
+    }
+}
+
+/* ---- the manager process -------------------------------------------------- */
+
+static HANDLE start_engine(uint64_t mb)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    size_t bytes = sizeof(shared) + (size_t)(g.pages / 8);
+    wchar_t exe[MAX_PATH], cmd[2 * MAX_PATH];
+    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, (DWORD)bytes, NULL), wait[2];
+    g_request = CreateEventW(&sa, FALSE, FALSE, NULL);
+    g_done = CreateEventW(&sa, FALSE, FALSE, NULL);
+    g_check = CreateEventW(&sa, FALSE, FALSE, NULL);
+    g_full = CreateEventW(&sa, TRUE, FALSE, NULL);
+    g_shared = map ? (shared *)MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    if (!g_shared) return NULL;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    SetHandleInformation(si.hStdOutput, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    SetHandleInformation(si.hStdError, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" engine %llu %llu %llu %llu %llu %llu", exe, mb, (ULONGLONG)(ULONG_PTR)map, (ULONGLONG)(ULONG_PTR)g_request, (ULONGLONG)(ULONG_PTR)g_done, (ULONGLONG)(ULONG_PTR)g_full, (ULONGLONG)(ULONG_PTR)g_check);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return NULL;
+    CloseHandle(pi.hThread);
+    wait[0] = g_done;
+    wait[1] = pi.hProcess;
+    return WaitForMultipleObjects(2, wait, FALSE, 60000) == WAIT_OBJECT_0 ? pi.hProcess : NULL;
+}
+
+static HANDLE handle_arg(const char *a) { return (HANDLE)(ULONG_PTR)strtoull(a, NULL, 10); }
+
+int main(int argc, char **argv)
+{
+    int is_engine = argc == 8 && !strcmp(argv[1], "engine");
+    uint64_t mb = argc > 1 ? strtoull(argv[is_engine ? 2 : 1], NULL, 10) : 0;
+    static char out[1 << 16];
+    setvbuf(stdout, out, _IOFBF, sizeof out);
+    if (mb < 64) { printf("usage: xramd <disk size in MB> [no-swap]\n"); return 2; }
+    g.pages = mb << 8;
+    if (!enable_privilege(L"SeLockMemoryPrivilege") || !enable_privilege(L"SeIncreaseBasePriorityPrivilege")) die(L"privileges (run as SYSTEM)");
+    if (is_engine) {
+        g_shared = (shared *)MapViewOfFile(handle_arg(argv[3]), FILE_MAP_WRITE, 0, 0, 0);
+        g_request = handle_arg(argv[4]);
+        g_done = handle_arg(argv[5]);
+        g_full = handle_arg(argv[6]);
+        g_check = handle_arg(argv[7]);
+        if (!g_shared) die(L"open shared memory");
+        return engine();
+    }
     stamp();
+    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!start_engine(mb)) die(L"start the engine");
+    if (!CreateThread(NULL, 0, reporter, NULL, 0, NULL)) die(L"start threads");
+    set_windows_options();
     if (connect_disk()) return 1;
     say(L"Connected: %llu MB of compressed memory.", mb);
     if (argc > 2) { WaitForSingleObject(g_stop, INFINITE); return 0; }
+    if (!guard_init(g_stop, g_full, 64 << 20)) die(L"start the out-of-memory guard");
     if (swap_on()) return 1;
     lock_everything();
     if (!CreateThread(NULL, 0, reclaimer, NULL, 0, NULL)) die(L"start threads");

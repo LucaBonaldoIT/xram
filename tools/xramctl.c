@@ -2,6 +2,8 @@
  * Copyright (C) 2026 Luca Bonaldo */
 /* xramctl: installs xram, puts a pagefile on it at every boot, shows its state. */
 #include "swap.h"
+#include "dict.h"
+#include "symbols.h"
 #include <winioctl.h>
 #include <ntddscsi.h>
 #include <setupapi.h>
@@ -85,6 +87,7 @@ static int reclaim_open(reclaimer *c)
     c->first_page = e.Extents[0].StartingOffset.QuadPart / XR_PAGE;
     c->r.name_bytes = 2 * (unsigned)swprintf(c->r.name, XRAM_MAX_NAME, L"\\??\\%s\\pagefile.sys", vol + 4);
     wcscat(vol, L"\\");
+    layout_known(&c->r.layout);
     return GetDiskFreeSpaceW(vol, &spc, &bps, &fc, &tc) && spc * bps == XR_PAGE && enable_privilege(SE_CREATE_PAGEFILE_NAME);
 }
 
@@ -150,6 +153,28 @@ static DWORD WINAPI reclaim_thread(void *stop)
         }
         if (!known) { say(L"Releasing freed pages is on."); known = 1; }
     }
+    return 0;
+}
+
+/* Some time after the start, when there are programs to learn from. */
+static DWORD WINAPI dict_thread(void *stop)
+{
+    xram_dict *d;
+    HANDLE a;
+    DWORD n;
+    if (WaitForSingleObject((HANDLE)stop, 45000) != WAIT_TIMEOUT) return 0;
+    d = (xram_dict *)calloc(1, sizeof *d);
+    a = open_adapter(find_disk());
+    if (!d || a == INVALID_HANDLE_VALUE) return 1;
+    d->magic = XRAM_DICT_MAGIC;
+    d->bytes = (unsigned)dict_make(d->data, XRAM_DICT_MAX);
+    stamp();
+    if (!d->bytes) say(L"No dictionary: not enough to learn from.");
+    else if (!DeviceIoControl(a, IOCTL_MINIPORT_PROCESS_SERVICE_IRP, d, sizeof *d, d, sizeof *d, &n, NULL)) fail(L"send the dictionary");
+    else say(d->result == XR_OK ? L"Compressing with a dictionary of %u KB from now on." : L"The dictionary of %u KB was refused (%u).", d->bytes >> 10, d->result);
+    SecureZeroMemory(d, sizeof *d);
+    free(d);
+    CloseHandle(a);
     return 0;
 }
 
@@ -224,6 +249,7 @@ static void WINAPI svc_main(DWORD argc, wchar_t **argv)
     if (!rc) {
         say(L"Out-of-memory guard is on.");
         CreateThread(NULL, 0, reclaim_thread, g_stop, 0, NULL);
+        CreateThread(NULL, 0, dict_thread, g_stop, 0, NULL);
         svc_state(SERVICE_RUNNING, 0);
         guard_run();
     }
@@ -373,6 +399,16 @@ static int status(void)
     return 0;
 }
 
+static int symbols(const wchar_t *pdb)
+{
+    xram_layout l;
+    const wchar_t *e = layout_learn(pdb, &l);
+    if (e) { say(L"error: %s", e); return 1; }
+    say(L"Learned the layout of kernel %08X/%08X: partition %X, count %X, files %X; size %X, free %X, name %X, bitmaps %X, flags %X, lock %X, special %X; allocated %X, reserved %X.\nTakes effect at the next start of Windows.",
+        l.time, l.image_size, l.partition, l.count, l.files, l.size, l.free, l.name, l.bitmaps, l.flags, l.lock, l.special, l.allocated, l.reserved);
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc >= 2 && !wcscmp(argv[1], L"service")) {
@@ -383,6 +419,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc == 2 && !wcscmp(argv[1], L"start")) return swap_on();
     if (argc == 2 && !wcscmp(argv[1], L"check")) return reclaim_command(XRAM_RECLAIM_CHECK);
     if (argc == 2 && !wcscmp(argv[1], L"reclaim")) return reclaim_command(XRAM_RECLAIM_RELEASE);
+    if (argc >= 2 && argc <= 3 && !wcscmp(argv[1], L"symbols")) return symbols(argc == 3 ? argv[2] : NULL);
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return uninstall();
     if (argc == 2 && !wcscmp(argv[1], L"install")) return install(100, 0);
     if (argc == 4 && !wcscmp(argv[1], L"install") && !wcscmp(argv[2], L"--size")) {
@@ -394,6 +431,8 @@ int wmain(int argc, wchar_t **argv)
     say(L"usage: xramctl install [--size 100%% | --size 8192MB]\n"
         L"       xramctl status\n"
         L"       xramctl start        put the pagefile on xram now (done at every boot)\n"
+        L"       xramctl symbols      after an update of Windows: learn from Microsoft's public symbols where\n"
+        L"                            it notes freed pages (tells Microsoft the build of Windows)\n"
         L"       xramctl uninstall");
     return 2;
 }
