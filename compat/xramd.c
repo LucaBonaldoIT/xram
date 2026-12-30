@@ -173,6 +173,7 @@ typedef struct {
     volatile ULONGLONG early_avail; /* free RAM when memory was found nearly full */
     volatile ULONGLONG least_commit;    /* least that Windows had left to promise */
     volatile LONG net_error, sessions, bad_request;
+    volatile LONG rehearse, largest;
     volatile LONG resets, closed;       /* reset requests; code line where the last connection ended */
     volatile LONG slowest, slowest_idle;    /* ms: longest request, longest time without any while connected */
     volatile LONG op;
@@ -705,6 +706,7 @@ static void serve(SOCKET s)
             if (!(q[0] & 0x40)) g_exp_cmd++;
             InterlockedIncrement(&g_inflight);
             LeaveCriticalSection(&g_send);
+            if ((LONG)c->edtl > g_shared->largest) g_shared->largest = (LONG)c->edtl;
             if (c->edtl > XFER || n > c->edtl) ENDED;
             if (n && !recv_all(s, c->data, (n + 3) & ~3u)) ENDED;
             c->got = n;
@@ -966,9 +968,9 @@ static int connect_disk(void)
 static void print_status(void)
 {
     xr_stats s = g_shared->stats;
-    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, resets %ld, ended at line %ld, slowest request %ld ms, longest pause %ld ms, early alarm at %llu MB, least commit left %llu MB",
+    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, resets %ld, rehearsal %ld, largest %ld KB, ended at line %ld, slowest request %ld ms, longest pause %ld ms, early alarm at %llu MB, least commit left %llu MB",
         (s.pages_zstd + s.pages_raw + s.pages_fill) >> 8, (s.mem_bytes - s.reserve_bytes) >> 20, s.pages_raw >> 8, s.dropped >> 8, g_shared->gaps, g_shared->checked, s.err_nomem, s.err_corrupt, s.err_dropped,
-        g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->resets, g_shared->closed, g_shared->slowest, g_shared->slowest_idle, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
+        g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->resets, g_shared->rehearse, g_shared->largest >> 10, g_shared->closed, g_shared->slowest, g_shared->slowest_idle, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
 }
 
 static DWORD WINAPI reporter(void *arg)
@@ -1038,6 +1040,49 @@ static DWORD WINAPI keep_warm(void *arg)
     }
 }
 
+/* Windows' iSCSI driver drops its connection when it gets no memory for a
+ * request, and connects again from the System process. That takes pageable
+ * data of Windows as well: the token of that process, and what the firewall
+ * and TCP look up for a new connection. So the same things are done here all
+ * the time, by a thread on which nothing depends. */
+static DWORD WINAPI rehearse(void *arg)
+{
+    static BYTE buf[8192];
+    static const TOKEN_INFORMATION_CLASS what[] = { TokenUser, TokenGroups, TokenPrivileges, TokenOwner, TokenPrimaryGroup, TokenDefaultDacl, TokenSource, TokenStatistics, TokenIntegrityLevel, TokenSessionId };
+    struct sockaddr_in a = { 0 };
+    struct linger now = { 1, 0 };
+    HANDLE p = enable_privilege(L"SeDebugPrivilege") ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 4) : NULL, t = NULL;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    DWORD n;
+    int i, len = sizeof a;
+    (void)arg;
+    if (p && !OpenProcessToken(p, TOKEN_QUERY | READ_CONTROL, &t)) OpenProcessToken(p, TOKEN_QUERY, &t);
+    g_shared->rehearse = !p ? 1 : !t ? 2 : 3;
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 4) || getsockname(l, (struct sockaddr *)&a, &len)) l = INVALID_SOCKET;
+    for (i = 0;; i++) {
+        size_t k;
+        Sleep(25);
+        for (k = 0; t && k < ARRAYSIZE(what); k++) GetTokenInformation(t, what[k], buf, sizeof buf, &n);
+        if (t) GetKernelObjectSecurity(t, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, buf, sizeof buf, &n);
+        if (p) GetKernelObjectSecurity(p, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, buf, sizeof buf, &n);
+        if (l != INVALID_SOCKET && i % 4 == 0) {
+            SOCKET c = socket(AF_INET, SOCK_STREAM, 0), s;
+            if (c == INVALID_SOCKET) continue;
+            if (!connect(c, (struct sockaddr *)&a, sizeof a) && (s = accept(l, NULL, NULL)) != INVALID_SOCKET) closesocket(s);
+            setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&now, sizeof now);
+            closesocket(c);
+        }
+    }
+}
+
+/* For tests only: cuts the connection every so many seconds. */
+static DWORD WINAPI cut_often(void *arg)
+{
+    for (;;) { Sleep((DWORD)(ULONG_PTR)arg * 1000); shutdown(g_s, SD_BOTH); }
+}
+
 static DWORD WINAPI listener(void *arg)
 {
     int i;
@@ -1075,8 +1120,10 @@ static void open_port(void)
     for (i = 0; i < SPARES; i++) if (!open_spare(&g_spare[i])) die(L"open sockets");
 }
 
+static DWORD setting(const wchar_t *name);
 static int engine(void)
 {
+    DWORD cut = setting(L"TestCutSeconds");
     SYSTEM_INFO si;
     uint32_t i;
     uint8_t *buf;
@@ -1105,6 +1152,8 @@ static int engine(void)
     }
     if ((g_direct = xr_worker_create(1)) == NULL) die(L"allocate memory");
     open_port();
+    CreateThread(NULL, 0, rehearse, NULL, 0, NULL);
+    if (cut) CreateThread(NULL, 0, cut_often, (void *)(ULONG_PTR)cut, 0, NULL);
     if (!CreateThread(NULL, 0, maintenance, NULL, 0, NULL) || !CreateThread(NULL, 0, listener, NULL, 0, NULL) || !CreateThread(NULL, 0, spares, NULL, 0, NULL) || !CreateThread(NULL, 0, keep_warm, NULL, 0, NULL)) die(L"start threads");
     VirtualLock(g_shared, sizeof *g_shared + (size_t)(g.pages / 8));
     lock_everything();
@@ -1281,6 +1330,15 @@ int main(int argc, char **argv)
         SERVICE_TABLE_ENTRYW t[] = { { SVC_NAME, svc_main }, { NULL, NULL } };
         return StartServiceCtrlDispatcherW(t) ? 0 : fail(L"service");
     }
+    if (argc >= 2 && !strcmp(argv[1], "install")) {
+        if (strcmp(argv[argc - 1], "--experimental")) {
+            printf("xramd is an experiment: under heavy load it can crash Windows, and unsaved work\n"
+                   "is lost. In tests with more programs than RAM this took only minutes. Do not use\n"
+                   "it on a PC you need. To install it anyway, add --experimental at the end.\n");
+            return 2;
+        }
+        argc--;
+    }
     if (argc == 2 && !strcmp(argv[1], "status")) return status();
     if (argc == 2 && !strcmp(argv[1], "uninstall")) return uninstall();
     if (argc == 2 && !strcmp(argv[1], "install")) return install(100, 0);
@@ -1292,7 +1350,7 @@ int main(int argc, char **argv)
         mb = 0;
     }
     if (mb < 64) {
-        printf("usage: xramd install [--size 100%% | --size 8192MB]\n       xramd status\n       xramd uninstall\n"
+        printf("usage: xramd install [--size 100%% | --size 8192MB] --experimental\n       xramd status\n       xramd uninstall\n"
                "       xramd <size in MB> [no-swap]    run now, without installing (as SYSTEM)\n");
         return 2;
     }

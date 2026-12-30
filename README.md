@@ -34,7 +34,8 @@ uncompressed. The gain depends on how well your data compresses. If it compresse
 - [x] Swap returns by itself after a reboot
 - [x] When memory is completely full, close the largest program instead of crashing
 - [x] Give memory back when programs close (on supported Windows builds)
-- [x] A version without a driver of its own, which works with Secure Boot on
+- [ ] A version without a driver of its own, for Secure Boot: runs, but can crash
+      Windows under heavy load
 - [ ] Sleep and hibernation: not tested yet
 - [ ] Testing on physical hardware
 
@@ -93,13 +94,20 @@ therefore needs none: it is a normal service that offers the compressed disk to
 Windows' own iSCSI driver, over a connection inside the PC (127.0.0.1).
 
 ```bat
-xramd install
+xramd install --experimental
 ```
 
 Then restart Windows. `xramd status` shows its state, and `xramd uninstall` removes
 it after another restart. Use either this or the driver, not both.
 
-This version is more experimental than the driver:
+**This version is an experiment, and can crash Windows.** When Windows runs almost
+completely out of free memory, an allocation in its own network code can fail. It
+then drops the connection to the disk, and connecting again needs data that is on
+that same disk. In tests with programs using 5.6 to 8.4 GB on a PC with 6 GB of RAM,
+this happened within minutes in several runs, while others passed. xram cannot
+prevent it from the outside; the driver does not have this problem.
+
+It also differs in other ways:
 
 - Every page passes through Windows' network code, which costs CPU time.
 - Programs are closed a little before memory is completely full, because Windows'
@@ -117,7 +125,11 @@ This version is more experimental than the driver:
 
 - **Signing:** Windows only loads signed kernel drivers. Until xram has a
   Microsoft-certified one, the driver needs test signing, with Secure Boot turned
-  off. The [version without a driver](#with-secure-boot-on) does not.
+  off. The [version without a driver](#with-secure-boot-on) does not, but it is not
+  reliable. Windows may also refuse drivers that Microsoft has not certified with
+  Secure Boot off, once its
+  [driver policy](https://support.microsoft.com/en-US/Windows/Hardware/Drivers/the-windows-driver-policy)
+  is enforced on a PC.
 - **Freed memory depends on the Windows build:** Windows does not report when a
   pagefile page is no longer needed. xram looks it up in Windows' own,
   undocumented map, and only when its layout is known. 10.0.26100.9457 is built

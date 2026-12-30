@@ -9,7 +9,7 @@ if (-not $NoInstall) {
     Invoke-Command $s {
         if (Get-Service xramswap -ErrorAction SilentlyContinue) { "driver version: $(C:\xram\pkg\xramctl.exe uninstall)" }
         Unregister-ScheduledTask xramd -Confirm:$false -ErrorAction SilentlyContinue
-        C:\xram\xramd-new.exe install
+        C:\xram\xramd-new.exe install --experimental
     }
 }
 foreach ($i in 0..$Restarts) {

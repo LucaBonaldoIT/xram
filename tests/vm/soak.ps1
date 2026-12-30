@@ -12,7 +12,11 @@ function Invoke-InVm([scriptblock]$Do, $Argument, [int]$Seconds) {
 while ((Get-Date) -lt $end) {
     $round++
     $boot = @(Invoke-InVm { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; shutdown /r /f /t 0 } $null 60)[0]
-    Start-Sleep 20
+    foreach ($i in 1..20) {
+        Start-Sleep 10
+        $new = @(Invoke-InVm { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks } $null 60)
+        if ($new[0] -match '^\d+$' -and $new[0] -ne $boot) { break }
+    }
     $new = @(Invoke-InVm { Start-Sleep 50; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.Ticks; (Get-CimInstance Win32_PageFileUsage | Measure-Object AllocatedBaseSize -Sum).Sum } $null 170)
     if ($new[0] -eq $boot -or [int]$new[1] -lt 5000) { "round $round FAIL after the restart: $new"; return }
     foreach ($t in 'apps 8 700 30', 'full', 'apps 10 700 30', 'pressure', 'apps 12 700 30', 'full' | Sort-Object { Get-Random }) {
