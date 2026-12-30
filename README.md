@@ -143,8 +143,13 @@ It also differs in other ways:
   iSCSI driver needs some memory to work.
 - The service cannot be stopped while Windows runs. If it were ended by force,
   Windows would lose its pagefile and crash.
-- It changes two Windows settings, and restores them when uninstalled:
+- It changes these Windows settings, and restores them when uninstalled:
   `IoTimeoutValue` of the iSCSI driver (6 s) and `DisablePagingExecutive` (on).
+  Windows' own memory compression is off while xram is installed, as data it has
+  already compressed hardly shrinks any further.
+- For its own disk only, it sets `IdlePrioritySupported` to 0. Windows would
+  otherwise carry out reads of low priority one at a time, and programs in the
+  background would wait 40 times longer for their memory.
 - To find freed pages it briefly writes a partial memory dump to its
   folder in Program Files, readable by administrators only, and deletes it after reading.
 - With device encryption on, Windows starts to encrypt the new disk. xramd turns

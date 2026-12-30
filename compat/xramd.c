@@ -218,6 +218,7 @@ typedef struct slot {
     uint32_t done;                  /* pages already written */
     ULONGLONG since;                /* when memory first ran out */
     ULONGLONG came;
+    LONG64 at;                      /* the same, in ticks */
     ULONGLONG checking;             /* since when released pages are being checked */
     uint8_t status, sense[18];
     uint8_t *data;
@@ -279,6 +280,7 @@ typedef struct {
     volatile LONG offered, refused;     /* most connections Windows wants; code line of the last failed login */
     volatile LONG repeated, again, recovered, reassigned, last_reset, erl, added, add_error;
     volatile LONG resets, closed;       /* reset requests; code line where the last connection ended */
+    volatile LONG64 reads, t_work, t_lock, t_send, at_once, handed, by_conn[8];   /* where the time of reads goes */
     volatile LONG slowest, slowest_idle;    /* ms: longest request, longest time without any while connected */
     volatile LONG op;
     uint32_t scan;
@@ -434,8 +436,12 @@ static void slot_free_(slot *c)
     WakeConditionVariable(&g_free_cv);
 }
 
+static LONG64 ticks(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+
 static void finish(slot *c)
 {
+    LONG64 t0 = ticks(), t1, t2;
+    int read = c->reply && (c->bhs[32] == 0x28 || c->bhs[32] == 0x88);
     conn *k = c->conn;
     uint8_t h[48];
     uint32_t off = 0, sn = 0, moved = (c->bhs[1] & 0x40) ? c->reply : c->got;
@@ -443,6 +449,7 @@ static void finish(slot *c)
     if (c->since) { c->since = 0; InterlockedDecrement(&g_waiting); }
     { LONG ms = (LONG)(GetTickCount64() - c->came); if (ms > g_shared->slowest) g_shared->slowest = ms; }
     EnterCriticalSection(&k->send);
+    t1 = ticks();
     InterlockedDecrement(&g_inflight);
     if (c->session != k->generation) goto out;      /* that connection is gone */
     while (c->status == 0 && off < c->reply) {
@@ -475,6 +482,15 @@ static void finish(slot *c)
     }
 out:
     LeaveCriticalSection(&k->send);
+    if (read) {
+        t2 = ticks();
+        InterlockedIncrement64(&g_shared->reads);
+        InterlockedAdd64(&g_shared->t_work, t0 - c->at);
+        InterlockedAdd64(&g_shared->t_lock, t1 - t0);
+        InterlockedAdd64(&g_shared->t_send, t2 - t1);
+        InterlockedAdd64(&g_shared->at_once, g_inflight);
+        InterlockedIncrement64(&g_shared->by_conn[k - g_conn]);
+    }
     slot_free_(c);
     InterlockedDecrement(&k->inflight);
 }
@@ -948,6 +964,7 @@ static int drain_data(conn *k, uint32_t n)
     return 1;
 }
 
+static DWORD setting(const wchar_t *name);
 static void serve(conn *k)
 {
     SOCKET s = k->s;
@@ -960,6 +977,7 @@ static void serve(conn *k)
     if (!mode) ENDED;
     if (mode == 1) {
         LONG a = InterlockedIncrement(&g_shared->alive);
+
         if (a == USE_CONNS) g_shared->least_alive = a;
         limit = 0;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit);
@@ -996,6 +1014,7 @@ static void serve(conn *k)
             c->got = c->asked = c->r2t_sn = c->reply = c->done = 0;
             c->since = c->checking = 0;
             c->came = GetTickCount64();
+            c->at = ticks();
             c->status = 0;
             c->session = k->generation;
             c->active = 1;
@@ -1525,6 +1544,9 @@ static void print_status(void)
     say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, resets %ld (%ld), alive %ld, least %ld, added %ld (0x%08lX), repeated %ld, again %ld, recovered %ld, reassigned %ld, erl %ld, offered %ld, refused at line %ld (process %ld, %ld), rehearsal %ld, largest %ld KB, ended at line %ld, slowest request %ld ms, longest pause %ld ms, alarms %ld full %ld early %ld old (at %llu MB), least commit left %llu MB",
         (s.pages_zstd + s.pages_raw + s.pages_fill) >> 8, (s.mem_bytes - s.reserve_bytes) >> 20, s.pages_raw >> 8, s.dropped >> 8, g_shared->gaps, g_shared->checked, s.err_nomem, s.err_corrupt, s.err_dropped,
         g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->resets, g_shared->last_reset, g_shared->alive, g_shared->least_alive, g_shared->added, g_shared->add_error, g_shared->repeated, g_shared->again, g_shared->recovered, g_shared->reassigned, g_shared->erl, g_shared->offered, g_shared->refused, g_shared->seen_pid, g_shared->seen_error, g_shared->rehearse, g_shared->largest >> 10, g_shared->closed, g_shared->slowest, g_shared->slowest_idle, g_shared->alarm_dry, g_shared->alarm_early, g_shared->alarm_old, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
+    { LARGE_INTEGER f; double r = (double)max(1, g_shared->reads); QueryPerformanceFrequency(&f); r = 1e6 / f.QuadPart / r;
+      printf("reads %lld, each in us: work %.0f, lock %.0f, send %.0f; others under way %.1f; by connection", g_shared->reads, g_shared->t_work * r, g_shared->t_lock * r, g_shared->t_send * r, (double)g_shared->at_once / max(1, g_shared->reads));
+      { int i; for (i = 0; i < 8; i++) printf(" %lld", g_shared->by_conn[i]); } printf("\n"); }
 }
 
 static DWORD WINAPI reporter(void *arg)
@@ -1847,6 +1869,34 @@ static void disconnect_disk(void)
     for (i = 0; i < count; i++) if (s[i].TargetName && !_wcsicmp(s[i].TargetName, L"" IQN_W)) LogoutIScsiTarget(&s[i].SessionId);
 }
 
+/* Windows carries out reads of low priority one at a time, and as a rule only
+ * after 12 ms without any other: right for a mechanical disk. But programs in
+ * the background read their own memory that way, so 30 reads waited 6 ms each
+ * for a disk that needs 0.1. A documented setting of the disk class driver turns
+ * that off for one disk. It is read when the disk appears, under a name that
+ * can change. Returns how many disks did not have it yet. */
+static int no_slow_lane(void)
+{
+    static const wchar_t enum_key[] = L"SYSTEM\\CurrentControlSet\\Enum\\SCSI";
+    wchar_t dev[256], inst[256], path[1024];
+    HKEY k, d;
+    DWORD i, j, n, v, zero = 0;
+    int added = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enum_key, 0, KEY_READ, &k)) return 0;
+    for (i = 0; n = ARRAYSIZE(dev), !RegEnumKeyExW(k, i, dev, &n, NULL, NULL, NULL, NULL); i++) {
+        if (_wcsnicmp(dev, L"Disk&Ven_XRAM&", 14) || RegOpenKeyExW(k, dev, 0, KEY_READ, &d)) continue;
+        for (j = 0; n = ARRAYSIZE(inst), !RegEnumKeyExW(d, j, inst, &n, NULL, NULL, NULL, NULL); j++) {
+            swprintf(path, ARRAYSIZE(path), L"%s\\%s\\%s\\Device Parameters\\Classpnp", enum_key, dev, inst);
+            n = sizeof v;
+            if (!RegGetValueW(HKEY_LOCAL_MACHINE, path, L"IdlePrioritySupported", RRF_RT_REG_DWORD, NULL, &v, &n) && !v) continue;
+            if (!RegSetKeyValueW(HKEY_LOCAL_MACHINE, path, L"IdlePrioritySupported", REG_DWORD, &zero, sizeof zero)) added++;
+        }
+        RegCloseKey(d);
+    }
+    RegCloseKey(k);
+    return added;
+}
+
 /* Now and then Windows opens the first connection, and then no other for as long
  * as the session lasts. Swap on a single connection ends in a crash as soon as
  * that is lost, so it is not turned on before all are there. */
@@ -1856,12 +1906,16 @@ static int all_connections(void)
     for (try = 0; try < 6; try++) {
         g_try = try;
         if (try) {
-            say(L"Only %ld of %d connections (0x%08lX). Connecting again.", g_shared->alive, USE_CONNS, g_shared->add_error);
+            if (g_shared->alive < USE_CONNS) say(L"Only %ld of %d connections (0x%08lX). Connecting again.", g_shared->alive, USE_CONNS, g_shared->add_error);
+            else say(L"A setting of the disk was changed. Connecting again.");
             disconnect_disk();
             Sleep(2000);
             if (connect_disk()) return 0;
         }
-        for (i = 0; i < 100; i++, Sleep(100)) if (g_shared->alive >= USE_CONNS) return 1;
+        for (i = 0; i < 100 && g_shared->alive < USE_CONNS; i++) Sleep(100);
+        if (g_shared->alive < USE_CONNS) continue;
+        for (i = 0; i < 100 && find_disk() < 0; i++) Sleep(100);
+        if (!no_slow_lane() || try > 3) return 1;
     }
     return 0;
 }
