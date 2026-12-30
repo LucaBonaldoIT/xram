@@ -26,3 +26,14 @@ jobs:
       - name: Run
         shell: cmd
         run: out\${{ matrix.variant }}\core_test.exe 20 ${{ matrix.corpus }}
+      - name: Compare with BMI2
+        if: matrix.variant == 'rel'
+        shell: cmd
+        run: |
+          copy out\rel\core_test.exe out\plain.exe
+          set CL=/DSTATIC_BMI2=1
+          call build-tests.cmd rel || exit /b 1
+          for /L %%i in (1,1,3) do (
+            echo == plain & out\plain.exe bench C:\Windows\System32\shell32.dll C:\Windows\explorer.exe C:\Windows\System32\mshtml.dll
+            echo == BMI2 & out\rel\core_test.exe bench C:\Windows\System32\shell32.dll C:\Windows\explorer.exe C:\Windows\System32\mshtml.dll
+          )
