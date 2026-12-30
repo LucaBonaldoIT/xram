@@ -1590,13 +1590,14 @@ int main(int argc, char **argv)
     }
     if (argc >= 2 && !strcmp(argv[1], "install")) {
         if (strcmp(argv[argc - 1], "--experimental")) {
-            printf("xramd is an experiment: under heavy load it can crash Windows, and unsaved work\n"
-                   "is lost. In tests with more programs than RAM this took only minutes. Do not use\n"
-                   "it on a PC you need. To install it anyway, add --experimental at the end.\n");
+            printf("xramd is an experiment. It has crashed Windows in stress tests, which loses\n"
+                   "unsaved work, and it has never been tried on a physical PC. Do not use it on a\n"
+                   "PC you need. To install it anyway, add --experimental at the end.\n");
             return 2;
         }
         argc--;
     }
+    if (argc == 2 && !strcmp(argv[1], "version")) { printf("xramd " XRAM_VERSION "\n"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "status")) return status();
     if (argc == 2 && !strcmp(argv[1], "uninstall")) return uninstall();
     if (argc == 2 && !strcmp(argv[1], "install")) return install(100, 0);
@@ -1608,7 +1609,7 @@ int main(int argc, char **argv)
         mb = 0;
     }
     if (mb < 64) {
-        printf("usage: xramd install [--size 100%% | --size 8192MB] --experimental\n       xramd status\n       xramd uninstall\n"
+        printf("usage: xramd install [--size 100%% | --size 8192MB] --experimental\n       xramd status\n       xramd uninstall\n       xramd version\n"
                "       xramd <size in MB> [no-swap]    run now, without installing (as SYSTEM)\n");
         return 2;
     }

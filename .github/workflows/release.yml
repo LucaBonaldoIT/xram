@@ -1,0 +1,38 @@
+name: Release
+# A tag builds xramd, the version without a driver, and makes a draft release.
+# It is published by hand, after that very file has been tested.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: cmd
+        run: build-compat.cmd
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          $own = & out\compat\xramd.exe version
+          if ($own -ne "xramd $v") { throw "The tag says $v, the program says $own" }
+          $d = "xramd-$v-x64"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item out\compat\xramd.exe, LICENSE $d
+          Copy-Item third_party\zstd\LICENSE $d\LICENSE-zstd.txt
+          Copy-Item compat\README.txt $d
+          Compress-Archive $d "$d.zip"
+          "$((Get-FileHash "$d.zip" -Algorithm SHA256).Hash.ToLower())  $d.zip" | Set-Content "$d.zip.sha256"
+      - name: Draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          gh release create $env:GITHUB_REF_NAME --draft --prerelease --verify-tag --title "xram $v" --notes-file compat\RELEASE.md "xramd-$v-x64.zip" "xramd-$v-x64.zip.sha256"

@@ -15,6 +15,8 @@
 #include <winternl.h>
 #include <stdio.h>
 
+#define XRAM_VERSION "0.1.0-alpha.1"
+
 extern FILE *g_log;             /* set when running as a service */
 void say(const wchar_t *fmt, ...);
 int fail(const wchar_t *what);

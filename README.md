@@ -112,10 +112,11 @@ it after another restart. Use either this or the driver, not both.
 
 **This version is an experiment, and can crash Windows.** When Windows runs almost
 completely out of free memory, an allocation in its own network code can fail. It
-then drops the connection to the disk, and connecting again needs data that is on
-that same disk. In tests with programs using 5.6 to 8.4 GB on a PC with 6 GB of RAM,
-this happened within minutes in several runs, while others passed. xram cannot
-prevent it from the outside; the driver does not have this problem.
+then drops a connection to the disk, and connecting again may need data that is on
+that same disk. xramd therefore keeps four connections: the others go on while
+Windows replaces the lost one. That survives what used to crash within minutes, but
+if all of them are lost, Windows still crashes. This has happened in a stress test
+that cut a connection every 5 seconds. The driver does not have this problem.
 
 It also differs in other ways:
 
