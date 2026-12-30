@@ -597,16 +597,28 @@ static int execute(slot *c, xr_worker *w)
     return 1;
 }
 
+static slot *g_reads, *g_reads_end;     /* like g_head and g_tail, which hold the rest */
+static int g_ahead;                     /* reads that went before a waiting write */
+
 static DWORD WINAPI worker(void *arg)
 {
     xr_worker *w = (xr_worker *)arg;
     for (;;) {
         slot *c;
         EnterCriticalSection(&g_q);
-        while (!g_head) SleepConditionVariableCS(&g_cv, &g_q, INFINITE);
-        c = g_head;
-        g_head = c->next;
-        if (!g_head) g_tail = NULL;
+        while (!g_head && !g_reads) SleepConditionVariableCS(&g_cv, &g_q, INFINITE);
+        /* Reads first: a program waits for each of them. Not without end, as
+         * Windows needs the writes to get free memory. */
+        if (g_reads && (!g_head || g_ahead < 8)) {
+            c = g_reads;
+            g_reads = c->next;
+            if (g_head) g_ahead++;
+        } else {
+            c = g_head;
+            g_head = c->next;
+            if (!g_head) g_tail = NULL;
+            g_ahead = 0;
+        }
         LeaveCriticalSection(&g_q);
         if (c->session != c->conn->generation) {
             if (c->checking) InterlockedExchange(&g_shared->check, CHECK_NONE);
@@ -629,8 +641,13 @@ static void queue(slot *c)
 {
     EnterCriticalSection(&g_q);
     c->next = NULL;
-    if (g_tail) g_tail->next = c; else g_head = c;
-    g_tail = c;
+    if (c->bhs[32] == 0x28 || c->bhs[32] == 0x88) {
+        if (g_reads) g_reads_end->next = c; else g_reads = c;
+        g_reads_end = c;
+    } else {
+        if (g_tail) g_tail->next = c; else g_head = c;
+        g_tail = c;
+    }
     LeaveCriticalSection(&g_q);
     WakeConditionVariable(&g_cv);
 }
@@ -911,13 +928,15 @@ static void ended(conn *k, int line)
 }
 #define ENDED do { ended(k, __LINE__); return; } while (0)
 /* Answers a small read at once: a program is waiting for it, and waking a
- * worker takes longer than the work itself. */
+ * worker takes longer than the work itself. But only if no other request has
+ * arrived yet: those would wait for this one, with the other processors idle. */
 #define DIRECT_PAGES 16
 static int direct_read(slot *c)
 {
     const uint8_t *b = c->bhs + 32;
     uint32_t n = b[0] == 0x28 ? b[7] << 8 | b[8] : b[0] == 0x88 ? be32(b + 10) : 0;
-    if (!n || n > DIRECT_PAGES || !execute(c, c->conn->direct)) return 0;
+    u_long more = 0;
+    if (!n || n > DIRECT_PAGES || (n > 1 && !ioctlsocket(c->conn->s, FIONREAD, &more) && more >= 48) || !execute(c, c->conn->direct)) return 0;
     finish(c);
     return 1;
 }
