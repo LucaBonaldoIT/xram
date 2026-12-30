@@ -18,7 +18,7 @@ exit /b 0
 
 :iscsi
 if not exist out\iscsi mkdir out\iscsi
-cl %CF% /O2 /Zi /DZSTD_DISABLE_ASM=1 /Ithird_party\zstd /Foout\iscsi\ /Fdout\iscsi\ /Feout\iscsi\iscsi_test.exe tests\iscsi_test.c compat\kdump.c tools\swap.c tools\guard.c tools\dict.c tools\symbols.c %SRC:tests\core_test.c=% /link ws2_32.lib iphlpapi.lib advapi32.lib iscsidsc.lib ole32.lib wtsapi32.lib dbghelp.lib winhttp.lib
+cl %CF% /O2 /Zi /DZSTD_DISABLE_ASM=1 /Ithird_party\zstd /Foout\iscsi\ /Fdout\iscsi\ /Feout\iscsi\iscsi_test.exe tests\iscsi_test.c compat\kdump.c compat\top.c tools\swap.c tools\guard.c tools\dict.c tools\symbols.c %SRC:tests\core_test.c=% /link ws2_32.lib iphlpapi.lib advapi32.lib iscsidsc.lib ole32.lib wtsapi32.lib dbghelp.lib winhttp.lib
 exit /b %errorlevel%
 
 :rel

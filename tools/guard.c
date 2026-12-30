@@ -37,6 +37,19 @@ static query_system_t p_query_system;
 static query_process_t p_query_process;
 static BYTE *g_procs;
 static HANDLE g_stop, g_full;
+void (*g_explain)(void);                /* logs why memory was found full */
+
+wchar_t g_protect[512];
+int g_message = 1;
+static int listed(const wchar_t *list, const wchar_t *name, size_t len)
+{
+    while (*list) {
+        size_t n = wcscspn(list, L";");
+        if (n == len && !_wcsnicmp(list, name, n)) return 1;
+        list += n + (list[n] == L';');
+    }
+    return 0;
+}
 
 /* Part of Windows, or needed to use it; closing them gains little or does harm. */
 static int spared(const UNICODE_STRING *n)
@@ -46,7 +59,7 @@ static int spared(const UNICODE_STRING *n)
         L"lsaiso.exe", L"dwm.exe", L"explorer.exe", L"fontdrvhost.exe", L"sihost.exe", L"MsMpEng.exe", L"LogonUI.exe",
         L"Registry", L"Memory Compression", L"Secure System", L"System", L"vmmem", L"vmms.exe", L"xramd.exe", L"xramctl.exe" };
     size_t i, len = n->Length / 2;
-    if (!n->Buffer || !len) return 1;
+    if (!n->Buffer || !len || listed(g_protect, n->Buffer, len)) return 1;
     for (i = 0; i < ARRAYSIZE(names); i++)
         if (wcslen(names[i]) == len && !_wcsnicmp(names[i], n->Buffer, len)) return 1;
     return 0;
@@ -185,6 +198,8 @@ void guard_run(void)
         ResetEvent(g_full);
         stamp();
         say(L"Memory was full: closed %s, which used %llu MB (took %llu ms).", v.name, (unsigned long long)(v.bytes >> 20), gone);
+        if (g_explain) g_explain();
+        if (!g_message) continue;
         _snwprintf(text, 255, L"Memory was full. To keep Windows running, xram closed %s, which used %llu MB.", v.name, (unsigned long long)(v.bytes >> 20));
         text[255] = 0;
         if (!v.session) v.session = WTSGetActiveConsoleSessionId();

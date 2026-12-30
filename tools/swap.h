@@ -38,7 +38,10 @@ int swap_on(void);
 unsigned pagefile_runs(HANDLE volume, ULONGLONG first_page, BYTE *buf, xram_run *run, unsigned max);
 
 /* Out-of-memory guard. full: event to act on. ws: working set to reserve. */
+extern wchar_t g_protect[512];  /* programs never to close, as "word.exe;excel.exe" */
+extern int g_message;           /* tell the user when one was closed */
 int guard_init(HANDLE stop, HANDLE full, SIZE_T ws);
 void guard_run(void);
+extern void (*g_explain)(void);
 
 #endif

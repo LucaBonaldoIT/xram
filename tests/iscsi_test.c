@@ -477,6 +477,7 @@ int main(int argc, char **argv)
     ULONGLONG begun, last_session;
     xr_stats st;
     uint8_t *buf;
+    read_settings();
     g.pages = PAGES;
     g_shared = (shared *)calloc(1, sizeof *g_shared + PAGES / 8);
     if (!g_shared) return 1;
