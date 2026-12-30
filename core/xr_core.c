@@ -28,7 +28,7 @@
 #define GROUPS 4u
 #define STRIPES 1024u
 
-enum { ST_EMPTY = 0, ST_FILL, ST_ZSTD, ST_RAW };
+enum { ST_EMPTY = 0, ST_FILL, ST_ZSTD, ST_RAW, ST_DROPPED };
 
 typedef struct {
     union {
@@ -36,7 +36,8 @@ typedef struct {
         uint64_t fill;
     } u;
     uint32_t csum;
-    uint32_t state;
+    uint16_t state;
+    uint16_t scan;              /* low bits of the scan count when written */
 } entry_t;
 
 typedef struct {
@@ -60,6 +61,7 @@ struct xr_store {
     block_t *blocks;
     xr_lock_t stripe[STRIPES];
     class_t cls[MAX_CLASSES];
+    volatile LONG scan;
     uint32_t ncls, raw_cls;
     uint8_t size_to_cls[MAX_SLOT / STEP + 1];
 
@@ -264,25 +266,31 @@ static void entry_count(xr_store *z, const entry_t *e, int64_t d)
     }
 }
 
-/* Swap in a new entry, then release what the old one referred to. In between,
- * the old slot still names this page but the entry no longer points at it;
- * the compactor recognises that and leaves the slot alone. */
+/* Release what an entry that was just replaced referred to. Until then, the
+ * old slot still names this page but the entry no longer points at it; the
+ * compactor recognises that and leaves the slot alone. */
+static void entry_release(xr_store *z, uint64_t page, const entry_t *old)
+{
+    entry_count(z, old, -1);
+    if (old->state == ST_ZSTD || old->state == ST_RAW) {
+        uint32_t ci = entry_cls(z, old);
+        xr_irql_t q = xr_lock(&z->cls[ci].lock);
+        slot_free(z, ci, old->u.o.block, old->u.o.slot, (uint32_t)page, 0);
+        xr_unlock(&z->cls[ci].lock, q);
+    }
+}
+
 static void entry_replace(xr_store *z, uint64_t page, const entry_t *e)
 {
     xr_lock_t *l = stripe_of(z, page);
     xr_irql_t q = xr_lock(l);
     entry_t old = z->table[page];
     z->table[page] = *e;
+    z->table[page].scan = (uint16_t)z->scan;    /* read under the lock: see xr_drop */
     xr_unlock(l, q);
 
     entry_count(z, e, 1);
-    entry_count(z, &old, -1);
-    if (old.state == ST_ZSTD || old.state == ST_RAW) {
-        uint32_t ci = entry_cls(z, &old);
-        q = xr_lock(&z->cls[ci].lock);
-        slot_free(z, ci, old.u.o.block, old.u.o.slot, (uint32_t)page, 0);
-        xr_unlock(&z->cls[ci].lock, q);
-    }
+    entry_release(z, page, &old);
 }
 
 /* ---- public: pages ----------------------------------------------------- */
@@ -372,6 +380,9 @@ int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst)
     case ST_EMPTY:
         memset(dst, 0, XR_PAGE);
         return XR_OK;
+    case ST_DROPPED:
+        xr_add64(&z->st.dropped_reads, 1);
+        return XR_DROPPED;
     case ST_FILL:
         for (i = 0; i < XR_PAGE; i += 8) memcpy(w->page + i, &e.u.fill, 8);
         break;
@@ -399,6 +410,36 @@ int xr_discard(xr_store *z, uint64_t page, uint64_t count)
     xr_add64(&z->st.discards, count);
     for (; count; count--, page++) entry_replace(z, page, &e);
     return XR_OK;
+}
+
+void xr_count_lost(xr_store *z) { xr_add64(&z->st.err_dropped, 1); }
+
+uint32_t xr_scan_begin(xr_store *z) { return (uint32_t)InterlockedIncrement(&z->scan); }
+
+/* If the page was reused after the caller saw it free, that write came after
+ * xr_scan_begin and carries the new count. Counts wrap at 16 bits, which can
+ * only make a stale page wait for the next scan. */
+int xr_drop(xr_store *z, uint32_t scan, uint64_t page)
+{
+    xr_lock_t *l;
+    entry_t old;
+    xr_irql_t q;
+
+    if (page >= z->pages) return 0;
+    if (z->table[page].state == ST_EMPTY || z->table[page].state == ST_DROPPED) return 0;
+    l = stripe_of(z, page);
+    q = xr_lock(l);
+    old = z->table[page];
+    if (old.state == ST_EMPTY || old.state == ST_DROPPED || (uint32_t)z->scan != scan || old.scan == (uint16_t)scan) {
+        xr_unlock(l, q);
+        return 0;
+    }
+    memset(&z->table[page], 0, sizeof old);
+    z->table[page].state = ST_DROPPED;
+    xr_unlock(l, q);
+    entry_release(z, page, &old);
+    xr_add64(&z->st.dropped, 1);
+    return 1;
 }
 
 /* ---- maintenance ------------------------------------------------------- */

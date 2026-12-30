@@ -15,7 +15,7 @@ set "INCLUDE=%KIT%Include\%VER%\km;%KIT%Include\%VER%\km\crt;%KIT%Include\%VER%\
 set "LIB=%KIT%Lib\%VER%\km\x64"
 if not exist out\driver\obj mkdir out\driver\obj
 set CF=/nologo /c /MP /kernel /external:anglebrackets /external:W0 /O2 /Zi /GS /Gy /D_AMD64_ /D_WIN64 /DAMD64 /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A000008 /Foout\driver\obj\ /Fdout\driver\obj\
-cl %CF% /W4 /WX driver\xram.c core\xr_core.c || exit /b 1
+cl %CF% /W4 /WX driver\xram.c driver\reclaim.c core\xr_core.c || exit /b 1
 rem zstd is third-party code: do not fail on its warnings
 cl %CF% /W0 /DZSTD_LEGACY_SUPPORT=0 /DZSTD_DISABLE_ASM=1 third_party\zstd\common\*.c third_party\zstd\compress\*.c third_party\zstd\decompress\*.c || exit /b 1
 link /nologo /driver /subsystem:native,10.0 /entry:GsDriverEntry /machine:x64 /nodefaultlib /debug /opt:ref /opt:icf /release /out:out\driver\xram.sys /pdb:out\driver\xram.pdb out\driver\obj\*.obj ntoskrnl.lib hal.lib storport.lib bufferoverflowfastfailk.lib || exit /b 1

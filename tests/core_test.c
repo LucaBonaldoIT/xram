@@ -205,11 +205,86 @@ static void bench(const char *path)
     free(d); _aligned_free(o);
 }
 
+static void t_drop(void)
+{
+    static uint8_t a[4096], b[4096]; xr_store *z; xr_worker *w; xr_stats st; uint32_t i, s;
+    CHECK(xr_create(&z, 4000, 0, 1 << 20) == XR_OK); w = xr_worker_create(1); CHECK(w);
+    for (i = 0; i < 3000; i++) { gen(a, i + 1); CHECK(xr_store_page(z, w, i, a) == XR_OK); }
+    s = xr_scan_begin(z);
+    for (i = 0; i < 3000; i += 3) { gen(a, i + 9000); CHECK(xr_store_page(z, w, i, a) == XR_OK); } /* reused */
+    for (i = 0; i < 4000; i++) CHECK(xr_drop(z, s, i) == (i < 3000 && i % 3 != 0));
+    CHECK(!xr_drop(z, s, 1) && !xr_drop(z, s, 4000));
+    for (i = 0; i < 4000; i++) {
+        int r = xr_load_page(z, w, i, b);
+        if (i < 3000 && i % 3) { CHECK(r == XR_DROPPED); continue; }
+        CHECK(r == XR_OK);
+        if (i < 3000) gen(a, i + 9000); else memset(a, 0, 4096);
+        CHECK(!memcmp(a, b, 4096));
+    }
+    xr_get_stats(z, &st);
+    CHECK(st.dropped == 2000 && st.dropped_reads == 2000 && !st.err_corrupt && xr_test_check(z));
+    gen(a, 5); CHECK(xr_store_page(z, w, 1, a) == XR_OK && xr_load_page(z, w, 1, b) == XR_OK && !memcmp(a, b, 4096));
+    CHECK(xr_discard(z, 0, 4000) == XR_OK && xr_load_page(z, w, 2, b) == XR_OK);
+    s = xr_scan_begin(z); xr_scan_begin(z);
+    CHECK(xr_store_page(z, w, 7, a) == XR_OK && !xr_drop(z, s, 7));    /* an old scan drops nothing */
+    xr_worker_destroy(w); xr_destroy(z); printf("drop: ok\n");
+}
+
+/* The way Windows uses a pagefile: take a free page, write it, read it back,
+ * free it without telling anyone. Meanwhile another thread drops free pages. */
+#define DPAGES 20000u
+static uint8_t g_used[DPAGES]; static SRWLOCK g_used_lock = SRWLOCK_INIT; static volatile LONG64 g_scans;
+static DWORD WINAPI pager(void *arg)
+{
+    uint64_t s = 0x1234567 + (uintptr_t)arg * 7919; xr_worker *w = xr_worker_create(1);
+    static __declspec(thread) uint8_t a[4096], b[4096]; uint32_t page[64], i, n; uint64_t seed[64];
+    CHECK(w);
+    while (!g_stop) {
+        n = 1 + rnd(&s) % 64;
+        AcquireSRWLockExclusive(&g_used_lock);
+        for (i = 0; i < n; i++) { do page[i] = rnd(&s) % DPAGES; while (g_used[page[i]]); g_used[page[i]] = 1; }
+        ReleaseSRWLockExclusive(&g_used_lock);
+        for (i = 0; i < n; i++) { seed[i] = rnd(&s); gen(a, seed[i]); CHECK(xr_store_page(g_z, w, page[i], a) == XR_OK); }
+        for (i = 0; i < n; i++) { gen(a, seed[i]); CHECK(xr_load_page(g_z, w, page[i], b) == XR_OK && !memcmp(a, b, 4096)); }
+        AcquireSRWLockExclusive(&g_used_lock);
+        for (i = 0; i < n; i++) g_used[page[i]] = 0;
+        ReleaseSRWLockExclusive(&g_used_lock);
+        InterlockedAdd64(&g_ops, n);
+    }
+    xr_worker_destroy(w); return 0;
+}
+static DWORD WINAPI dropper(void *arg)
+{
+    static uint8_t map[DPAGES]; uint32_t i, s; (void)arg;
+    while (!g_stop) {
+        s = xr_scan_begin(g_z);
+        AcquireSRWLockExclusive(&g_used_lock); memcpy(map, g_used, DPAGES); ReleaseSRWLockExclusive(&g_used_lock);
+        for (i = 0; i < DPAGES; i++) if (!map[i]) xr_drop(g_z, s, i);
+        g_scans++;
+    }
+    return 0;
+}
+static void t_drop_threads(int seconds)
+{
+    HANDLE h[8]; int i; xr_stats st;
+    g_stop = 0; g_ops = 0;
+    CHECK(xr_create(&g_z, DPAGES, 0, 1 << 20) == XR_OK);
+    for (i = 0; i < 6; i++) h[i] = CreateThread(0, 0, pager, (void *)(uintptr_t)i, 0, 0);
+    h[6] = CreateThread(0, 0, dropper, 0, 0, 0); h[7] = CreateThread(0, 0, compactor, 0, 0, 0);
+    Sleep(seconds * 1000); g_stop = 1;
+    WaitForMultipleObjects(8, h, TRUE, INFINITE);
+    xr_get_stats(g_z, &st);
+    CHECK(xr_test_check(g_z) && st.dropped && !st.dropped_reads && !st.err_corrupt);
+    printf("drop while in use: %lld pages, %lld scans, %lld dropped, none in use\n", g_ops, g_scans, st.dropped);
+    xr_destroy(g_z);
+}
+
 int main(int argc, char **argv)
 {
     int i;
     setvbuf(stdout, NULL, _IONBF, 0);
-    t_basic(); t_nomem(); t_corrupt(); t_stack(); t_threads(argc > 1 ? atoi(argv[1]) : 5);
+    if (argc == 3 && !strcmp(argv[1], "drop")) { t_drop(); t_drop_threads(atoi(argv[2])); CHECK(g_live == 0); printf("ALL PASSED\n"); return 0; }
+    t_basic(); t_nomem(); t_corrupt(); t_stack(); t_drop(); t_threads(argc > 1 ? atoi(argv[1]) : 5); t_drop_threads(argc > 1 ? atoi(argv[1]) : 5);
     for (i = 2; i < argc; i++) bench(argv[i]);
     CHECK(g_live == 0);
     printf("ALL PASSED\n");

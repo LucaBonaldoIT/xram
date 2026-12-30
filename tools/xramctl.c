@@ -78,23 +78,31 @@ static int find_disk(void)
     return -1;
 }
 
+/* The adapter the disk belongs to; it takes our own requests. */
+static HANDLE open_adapter(int disk)
+{
+    SCSI_ADDRESS sa = { sizeof sa };
+    HANDLE h = open_disk(disk, GENERIC_READ | GENERIC_WRITE);
+    wchar_t p[32];
+    DWORD n;
+    BOOL ok;
+    if (h == INVALID_HANDLE_VALUE) return h;
+    ok = DeviceIoControl(h, IOCTL_SCSI_GET_ADDRESS, NULL, 0, &sa, sizeof sa, &n, NULL);
+    CloseHandle(h);
+    if (!ok) return INVALID_HANDLE_VALUE;
+    swprintf(p, 32, L"\\\\.\\Scsi%d:", sa.PortNumber);
+    return CreateFileW(p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+}
+
 static int get_stats(int disk, xr_stats *st)
 {
 #pragma pack(push, 4)       /* the reply follows the 28-byte header directly */
     struct { SRB_IO_CONTROL c; xr_stats s; } io = { 0 };
 #pragma pack(pop)
     C_ASSERT(sizeof io == sizeof(SRB_IO_CONTROL) + sizeof(xr_stats));
-    SCSI_ADDRESS sa = { sizeof sa };
-    HANDLE h = open_disk(disk, GENERIC_READ | GENERIC_WRITE);
-    wchar_t p[32];
+    HANDLE h = open_adapter(disk);
     DWORD n;
     BOOL ok;
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    ok = DeviceIoControl(h, IOCTL_SCSI_GET_ADDRESS, NULL, 0, &sa, sizeof sa, &n, NULL);
-    CloseHandle(h);
-    if (!ok) return 0;
-    swprintf(p, 32, L"\\\\.\\Scsi%d:", sa.PortNumber);
-    h = CreateFileW(p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
     io.c.HeaderLength = sizeof io.c;
     memcpy(io.c.Signature, XRAM_SIGNATURE, 8);
@@ -253,6 +261,182 @@ static int swap_on(void)
     return 0;
 }
 
+/* ---- releasing free pages ------------------------------------------------ */
+
+/* The driver finds out which pagefile pages are free (driver/reclaim.c). It
+ * needs to know where the pagefile is on the disk. A pagefile in use cannot be
+ * opened, but NTFS describes it when asked about the whole volume. */
+
+#define LAYOUT_BUF (1u << 20)
+
+typedef struct {
+    HANDLE adapter, volume;
+    BYTE *buf;
+    ULONGLONG first_page;       /* of the volume on the disk */
+    xram_reclaim r;
+} reclaimer;
+
+static int reclaim_open(reclaimer *c)
+{
+    wchar_t vol[MAX_PATH];
+    VOLUME_DISK_EXTENTS e;
+    DWORD n, spc, bps, fc, tc;
+    int disk = find_disk();
+    memset(c, 0, sizeof *c);
+    c->adapter = c->volume = INVALID_HANDLE_VALUE;
+    if (disk < 0 || !find_volume(disk, vol, MAX_PATH)) return 0;
+    c->adapter = open_adapter(disk);
+    c->volume = CreateFileW(vol, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    c->buf = (BYTE *)VirtualAlloc(NULL, LAYOUT_BUF, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (c->adapter == INVALID_HANDLE_VALUE || c->volume == INVALID_HANDLE_VALUE || !c->buf) return 0;
+    if (!DeviceIoControl(c->volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &e, sizeof e, &n, NULL) ||
+        e.NumberOfDiskExtents != 1 || e.Extents[0].DiskNumber != (DWORD)disk || e.Extents[0].StartingOffset.QuadPart % XR_PAGE) return 0;
+    c->first_page = e.Extents[0].StartingOffset.QuadPart / XR_PAGE;
+    c->r.name_bytes = 2 * (unsigned)swprintf(c->r.name, XRAM_MAX_NAME, L"\\??\\%s\\pagefile.sys", vol + 4);
+    wcscat(vol, L"\\");
+    return GetDiskFreeSpaceW(vol, &spc, &bps, &fc, &tc) && spc * bps == XR_PAGE && enable_privilege(SE_CREATE_PAGEFILE_NAME);
+}
+
+static void reclaim_close(reclaimer *c)
+{
+    if (c->adapter != INVALID_HANDLE_VALUE) CloseHandle(c->adapter);
+    if (c->volume != INVALID_HANDLE_VALUE) CloseHandle(c->volume);
+    if (c->buf) VirtualFree(c->buf, 0, MEM_RELEASE);
+}
+
+/* Read the extents of pagefile.sys into c->r.run. */
+static int find_runs(reclaimer *c)
+{
+    static const wchar_t want[] = L"pagefile.sys";
+    QUERY_FILE_LAYOUT_INPUT in = { 0 };
+    DWORD n;
+    in.Flags = QUERY_FILE_LAYOUT_RESTART | QUERY_FILE_LAYOUT_INCLUDE_NAMES | QUERY_FILE_LAYOUT_INCLUDE_STREAMS |
+               QUERY_FILE_LAYOUT_INCLUDE_EXTENTS | QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED;
+    in.FilterType = QUERY_FILE_LAYOUT_FILTER_TYPE_NONE;
+    c->r.runs = 0;
+    for (; DeviceIoControl(c->volume, FSCTL_QUERY_FILE_LAYOUT, &in, sizeof in, c->buf, LAYOUT_BUF, &n, NULL); in.Flags &= ~QUERY_FILE_LAYOUT_RESTART) {
+        QUERY_FILE_LAYOUT_OUTPUT *o = (QUERY_FILE_LAYOUT_OUTPUT *)c->buf;
+        FILE_LAYOUT_ENTRY *f = (FILE_LAYOUT_ENTRY *)(c->buf + o->FirstFileOffset);
+        DWORD k;
+        for (k = 0; k < o->FileEntryCount; k++, f = (FILE_LAYOUT_ENTRY *)((BYTE *)f + f->NextFileOffset)) {
+            FILE_LAYOUT_NAME_ENTRY *m = (FILE_LAYOUT_NAME_ENTRY *)((BYTE *)f + f->FirstNameOffset);
+            STREAM_LAYOUT_ENTRY *s = (STREAM_LAYOUT_ENTRY *)((BYTE *)f + f->FirstStreamOffset);
+            int match = 0;
+            while (f->FirstNameOffset) {
+                /* 5 is the root directory of an NTFS volume */
+                if ((m->ParentFileReferenceNumber & 0xFFFFFFFFFFFFull) == 5 && m->FileNameLength == sizeof want - 2 &&
+                    !_wcsnicmp(m->FileName, want, ARRAYSIZE(want) - 1)) match = 1;
+                if (!m->NextNameOffset) break;
+                m = (FILE_LAYOUT_NAME_ENTRY *)((BYTE *)m + m->NextNameOffset);
+            }
+            while (match && f->FirstStreamOffset) {
+                if (s->AttributeTypeCode == 0x80 /* data */ && s->ExtentInformationOffset) {
+                    RETRIEVAL_POINTERS_BUFFER *p = &((STREAM_EXTENT_ENTRY *)((BYTE *)s + s->ExtentInformationOffset))->ExtentInformation.RetrievalPointers;
+                    LONGLONG v = p->StartingVcn.QuadPart;
+                    DWORD i;
+                    for (i = 0; i < p->ExtentCount; v = p->Extents[i++].NextVcn.QuadPart) {
+                        xram_run *u = &c->r.run[c->r.runs];
+                        if (p->Extents[i].Lcn.QuadPart < 0) continue;
+                        if (c->r.runs == XRAM_MAX_RUNS) return 1;   /* the rest is just not released */
+                        u->file_page = v;
+                        u->disk_page = c->first_page + p->Extents[i].Lcn.QuadPart;
+                        u->count = p->Extents[i].NextVcn.QuadPart - v;
+                        c->r.runs++;
+                    }
+                }
+                if (!s->NextStreamOffset) break;
+                s = (STREAM_LAYOUT_ENTRY *)((BYTE *)s + s->NextStreamOffset);
+            }
+            if (match) return c->r.runs != 0;
+            if (!f->NextFileOffset) break;
+        }
+    }
+    return 0;
+}
+
+static int reclaim_send(reclaimer *c, unsigned op)
+{
+    DWORD n;
+    c->r.magic = XRAM_RECLAIM_MAGIC;
+    c->r.op = op;
+    return DeviceIoControl(c->adapter, IOCTL_MINIPORT_PROCESS_SERVICE_IRP, &c->r, sizeof c->r, &c->r, sizeof c->r, &n, NULL) && n == sizeof c->r;
+}
+
+/* The order matters: see xr_scan_begin. */
+static int reclaim_run(reclaimer *c, unsigned op)
+{
+    c->r.runs = 0;
+    if (!reclaim_send(c, XRAM_RECLAIM_BEGIN)) return 0;
+    if (c->r.result != XRAM_RECLAIM_OK) return 1;
+    return find_runs(c) && reclaim_send(c, op);
+}
+
+static const wchar_t *reclaim_text(unsigned r)
+{
+    static const wchar_t *const t[] = { L"ok", L"this build of Windows is not supported", L"pagefile not found",
+                                        L"unexpected structures", L"the map disagrees with Windows' count" };
+    return r < ARRAYSIZE(t) ? t[r] : L"unknown";
+}
+
+static void stamp(void)
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    say(L"--- %04d-%02d-%02d %02d:%02d:%02d, %llu s after boot", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, GetTickCount64() / 1000);
+}
+
+/* Any sign that the map is not what we think it is ends this for good. */
+static DWORD WINAPI reclaim_thread(void *stop)
+{
+    static reclaimer c;
+    int disk = find_disk(), known = 0;
+    DWORD wait = 0;
+    if (!reclaim_open(&c) || !VirtualLock(c.buf, LAYOUT_BUF)) {
+        fail(L"Freed pages are not released: open the xram volume");
+        return 1;
+    }
+    while (WaitForSingleObject((HANDLE)stop, wait) == WAIT_TIMEOUT) {
+        MEMORYSTATUSEX m = { sizeof m };
+        xr_stats s;
+        GlobalMemoryStatusEx(&m);
+        wait = m.ullAvailPhys > m.ullTotalPhys / 3 ? 2000 : 300;
+        if (!reclaim_run(&c, XRAM_RECLAIM_RELEASE)) continue;   /* short of memory: try again */
+        if (c.r.result == XRAM_RECLAIM_OK && get_stats(disk, &s) && s.err_dropped) {
+            stamp();
+            say(L"error: Windows read %lld pages after they were released. Restart Windows. Freed pages are no longer released.", s.err_dropped);
+            return 1;
+        }
+        if (c.r.result != XRAM_RECLAIM_OK) {
+            stamp();
+            say(L"Freed pages are not released: %s (kernel %08X/%08X, %u pages, free %u, map %u).", reclaim_text(c.r.result),
+                c.r.kernel_time, c.r.kernel_size, c.r.size, c.r.free_count, c.r.map_free);
+            return 1;
+        }
+        if (!known) { say(L"Releasing freed pages is on."); known = 1; }
+    }
+    return 0;
+}
+
+static int reclaim_command(unsigned op)
+{
+    static reclaimer c;
+    LARGE_INTEGER f, a, b;
+    unsigned i;
+    if (!reclaim_open(&c)) return fail(L"open the xram volume (run as administrator)");
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    if (!reclaim_run(&c, op)) return fail(L"reclaim");
+    QueryPerformanceCounter(&b);
+    say(L"%s (kernel %08X/%08X, %.1f ms)", reclaim_text(c.r.result), c.r.kernel_time, c.r.kernel_size, (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart);
+    say(L"pagefile %u pages, free: %u counted by Windows, %u in the map, %u not reserved either; released %llu",
+        c.r.size, c.r.free_count, c.r.map_free, c.r.map_usable, c.r.released);
+    say(L"reads of released pages: %llu gaps, %llu free, %llu in use, %llu unknown", c.r.reads[0], c.r.reads[1], c.r.reads[2], c.r.reads[3]);
+    for (i = 0; i < 4 && c.r.odd[i].count; i++) say(L"  in use: read of %u pages at %u, released %u to %u", c.r.odd[i].count, c.r.odd[i].page, c.r.odd[i].first, c.r.odd[i].last);
+    for (i = 0; i < c.r.runs && i < 8; i++) say(L"  file page %llu at disk page %llu, %llu pages", c.r.run[i].file_page, c.r.run[i].disk_page, c.r.run[i].count);
+    reclaim_close(&c);
+    return c.r.result != XRAM_RECLAIM_OK;
+}
+
 /* ---- out of memory ------------------------------------------------------ */
 
 /* Windows stops with a blue screen when RAM and every pagefile are full. Before
@@ -402,12 +586,6 @@ static int guard_init(void)
     return CreateThread(NULL, 0, watch_targets, NULL, 0, NULL) != NULL;
 }
 
-static void stamp(void)
-{
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    say(L"--- %04d-%02d-%02d %02d:%02d:%02d, %llu s after boot", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, GetTickCount64() / 1000);
-}
 
 static void guard_run(void)
 {
@@ -482,6 +660,7 @@ static void WINAPI svc_main(DWORD argc, wchar_t **argv)
     if (!rc && !guard_init()) { fail(L"start the out-of-memory guard"); rc = 1; }
     if (!rc) {
         say(L"Out-of-memory guard is on.");
+        CreateThread(NULL, 0, reclaim_thread, g_stop, 0, NULL);
         svc_state(SERVICE_RUNNING, 0);
         guard_run();
     }
@@ -626,7 +805,8 @@ static int status(void)
     if (used) say(L"ratio          %8.2f", (double)pages * XR_PAGE / (double)used);
     say(L"pages          zstd %lld, incompressible %lld, same-filled %lld", s.pages_zstd, s.pages_raw, s.pages_fill);
     say(L"operations     reads %lld, writes %lld, discards %lld", s.loads, s.stores, s.discards);
-    say(L"errors         out of memory %lld, corrupt %lld", s.err_nomem, s.err_corrupt);
+    say(L"released       %lld pages that Windows had freed", s.dropped);
+    say(L"errors         out of memory %lld, corrupt %lld, released too early %lld", s.err_nomem, s.err_corrupt, s.err_dropped);
     return 0;
 }
 
@@ -638,6 +818,8 @@ int wmain(int argc, wchar_t **argv)
     }
     if (argc == 2 && !wcscmp(argv[1], L"status")) return status();
     if (argc == 2 && !wcscmp(argv[1], L"start")) return swap_on();
+    if (argc == 2 && !wcscmp(argv[1], L"check")) return reclaim_command(XRAM_RECLAIM_CHECK);
+    if (argc == 2 && !wcscmp(argv[1], L"reclaim")) return reclaim_command(XRAM_RECLAIM_RELEASE);
     if (argc == 2 && !wcscmp(argv[1], L"uninstall")) return uninstall();
     if (argc == 2 && !wcscmp(argv[1], L"install")) return install(100, 0);
     if (argc == 4 && !wcscmp(argv[1], L"install") && !wcscmp(argv[2], L"--size")) {

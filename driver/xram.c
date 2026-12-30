@@ -10,6 +10,7 @@
 #include <storport.h>
 #include <ntddscsi.h>
 #include "xram_ioctl.h"
+#include "reclaim.h"
 
 #define MB (1024ull * 1024)
 #define MAX_WORKERS 32u
@@ -55,6 +56,8 @@ struct adapter {
     ULONG nworkers;
     worker_t workers[MAX_WORKERS];
     PETHREAD maint_thread;
+    ULONG *map;                 /* copy of Windows' pagefile maps, for reclaim */
+    KMUTEX map_lock;
 };
 
 static struct { ULONG percent, size_mb, limit_mb, reserve_mb, level; } g_cfg = { 100, 0, 0, 64, 1 };
@@ -161,6 +164,63 @@ static UCHAR io_control(adapter *a, PSCSI_REQUEST_BLOCK srb)
     return SRB_STATUS_SUCCESS;
 }
 
+/* Reads of released pages, by kind, and the first ones that should not happen. */
+static volatile LONG64 g_reads[4];
+static volatile LONG g_odd_n;
+static struct { unsigned int page, count, first, last; } g_odd[4];
+
+/* Called in the context of the program that sent the request. */
+static VOID process_service(PVOID ext, PVOID irp_)
+{
+    adapter *a = (adapter *)ext;
+    PIRP irp = (PIRP)irp_;
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    xram_reclaim *r = (xram_reclaim *)irp->AssociatedIrp.SystemBuffer;
+    LUID may = RtlConvertLongToLuid(SE_CREATE_PAGEFILE_PRIVILEGE);
+    NTSTATUS st = STATUS_INVALID_PARAMETER;
+    ULONG i;
+
+    irp->IoStatus.Information = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !a->store) { st = STATUS_INVALID_DEVICE_STATE; goto out; }
+    if (!SeSinglePrivilegeCheck(may, irp->RequestorMode)) { st = STATUS_PRIVILEGE_NOT_HELD; goto out; }
+    if (!r || sp->Parameters.DeviceIoControl.InputBufferLength != sizeof *r ||
+        sp->Parameters.DeviceIoControl.OutputBufferLength != sizeof *r || r->magic != XRAM_RECLAIM_MAGIC ||
+        r->op < XRAM_RECLAIM_BEGIN || r->op > XRAM_RECLAIM_RELEASE) goto out;
+    if (r->runs > XRAM_MAX_RUNS || r->name_bytes > sizeof r->name || (r->name_bytes & 1)) goto out;
+    for (i = 0; i < r->runs; i++)
+        if (r->run[i].disk_page >= a->pages || r->run[i].count > a->pages - r->run[i].disk_page || r->run[i].file_page >= a->pages) goto out;
+    KeWaitForSingleObject(&a->map_lock, Executive, KernelMode, FALSE, NULL);
+    reclaim(a->store, a->pages, a->map, r);
+    for (i = 0; i < 4; i++) r->reads[i] = (ULONG64)g_reads[i];
+    RtlCopyMemory(r->odd, g_odd, sizeof r->odd);
+    KeReleaseMutex(&a->map_lock, FALSE);
+    if (r->released) KeSetEvent(&a->maint, 0, FALSE);
+    irp->IoStatus.Information = sizeof *r;
+    st = STATUS_SUCCESS;
+out:
+    irp->IoStatus.Status = st;
+    StorPortCompleteServiceIrp(a, irp);
+}
+
+
+/* A read found pages first..last of a request released. Windows reads nearby
+ * pages together and ignores what it gets for the gaps, but it never begins or
+ * ends a request with a gap. Returns 0 if a page in use has been lost. */
+static int released_read(adapter *a, uint64_t lba, uint32_t count, uint32_t first, uint32_t last)
+{
+    int used;
+    if (first > 0 && last < count - 1) { InterlockedIncrement64(&g_reads[0]); return 1; }
+    used = reclaim_in_use(lba + (first ? last : first));
+    InterlockedIncrement64(&g_reads[used == 0 ? 1 : used == 1 ? 2 : 3]);
+    if (used == 0) return 1;
+    {
+        LONG n = InterlockedIncrement(&g_odd_n) - 1;
+        if (n < 4) { g_odd[n].page = (ULONG)lba; g_odd[n].count = count; g_odd[n].first = first; g_odd[n].last = last; }
+    }
+    xr_count_lost(a->store);
+    return 0;
+}
+
 /* ---- data path (worker threads, PASSIVE_LEVEL) -------------------------- */
 
 static void sleep_ms(LONG ms)
@@ -174,7 +234,7 @@ static UCHAR do_rw(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb, uint64_t l
 {
     UCHAR *va = NULL;
     srb_ext *x = (srb_ext *)srb->SrbExtension;
-    uint32_t i, tries = 0;
+    uint32_t i, tries = 0, first = MAXULONG, last = 0;
     int r;
 
     if (lba > a->pages || count > a->pages - lba) return sense(srb, 5, 0x21, 0);
@@ -190,6 +250,12 @@ static UCHAR do_rw(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb, uint64_t l
         UCHAR *p = va + (size_t)i * XR_PAGE;
         if (!write) {
             r = xr_load_page(a->store, w, lba + i, p);
+            if (r == XR_DROPPED) {
+                RtlZeroMemory(p, XR_PAGE);
+                if (first == MAXULONG) first = i;
+                last = i;
+                continue;
+            }
             if (r != XR_OK) return sense(srb, 3, 0x11, 0);
             continue;
         }
@@ -206,6 +272,7 @@ static UCHAR do_rw(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb, uint64_t l
          * answers that by taking the disk offline, pagefile included. */
         if (r != XR_OK) return sense(srb, 4, 0x44, 0);
     }
+    if (first != MAXULONG && !released_read(a, lba, count, first, last)) return sense(srb, 3, 0x11, 0);
     if (write) KeSetEvent(&a->maint, 0, FALSE);
     return SRB_STATUS_SUCCESS;
 }
@@ -383,6 +450,7 @@ static void adapter_stop(adapter *a)
     }
     xr_destroy(a->store);
     stash_release(a, MAXULONG);
+    if (a->map) ExFreePoolWithTag(a->map, XR_TAG);
     if (a->full_handle) ZwClose(a->full_handle);
     if (a->low_handle) ZwClose(a->low_handle);
     RtlZeroMemory(a, sizeof *a);
@@ -450,6 +518,9 @@ static ULONG find_adapter(PVOID ext, PVOID hw, PVOID bus, PVOID lower, PCHAR arg
     if (!a->low) a->low_handle = NULL;
     if (!a->full || !a->low) { adapter_stop(a); return SP_RETURN_ERROR; }
     KeClearEvent(a->full);
+    KeInitializeMutex(&a->map_lock, 0);
+    a->map = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (a->pages + 31) / 32 * 8, XR_TAG);
+    if (!a->map) { adapter_stop(a); return SP_RETURN_ERROR; }
 
     a->nworkers = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
     if (a->nworkers > MAX_WORKERS) a->nworkers = MAX_WORKERS;
@@ -600,6 +671,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING path)
     d.HwResetBus = hw_reset;
     d.HwAdapterControl = hw_control;
     d.HwFreeAdapterResources = hw_free;
+    d.HwProcessServiceRequest = process_service;
     d.DeviceExtensionSize = sizeof(adapter);
     d.SrbExtensionSize = sizeof(srb_ext);
     d.MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;

@@ -15,7 +15,7 @@
 #define XR_PAGE 4096u
 #define XR_BLOCK 65536u
 
-enum { XR_OK = 0, XR_NOMEM = 1, XR_CORRUPT = 2, XR_RANGE = 3 };
+enum { XR_OK = 0, XR_NOMEM = 1, XR_CORRUPT = 2, XR_RANGE = 3, XR_DROPPED = 4 };
 
 typedef struct xr_store xr_store;
 typedef struct xr_worker xr_worker;
@@ -37,6 +37,9 @@ typedef struct {
     int64_t compacted;      /* blocks released by compaction */
     int64_t err_nomem;
     int64_t err_corrupt;
+    int64_t dropped;        /* stale pages released by xr_drop */
+    int64_t dropped_reads;
+    int64_t err_dropped;    /* those that were in use: must stay 0 */
 } xr_stats;
 
 /* limit_bytes 0 = unlimited. reserve_bytes is allocated up front. */
@@ -51,6 +54,18 @@ void xr_worker_destroy(xr_worker *w);
 int xr_store_page(xr_store *z, xr_worker *w, uint64_t page, const void *src);
 int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst);
 int xr_discard(xr_store *z, uint64_t page, uint64_t count);
+
+/* Releasing pages whose owner no longer needs them, but never said so:
+ *   scan = xr_scan_begin(z);
+ *   ... find out which pages are free ...
+ *   xr_drop(z, scan, page);     for each of those
+ * A page written after xr_scan_begin is left alone, because it may have been
+ * put to use again since. Reading a dropped page gives XR_DROPPED, so that the
+ * caller can tell a harmless read from the loss of a page in use. */
+uint32_t xr_scan_begin(xr_store *z);
+int xr_drop(xr_store *z, uint32_t scan, uint64_t page); /* returns 1 if dropped */
+
+void xr_count_lost(xr_store *z);        /* a dropped page turned out to be in use */
 
 /* Maintenance, from a background thread. */
 int xr_refill(xr_store *z);              /* returns 1 if the reserve is full */
