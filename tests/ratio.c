@@ -5,6 +5,7 @@
  * zstd settings. Nothing is written to disk. */
 #include <windows.h>
 #include <tlhelp32.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +14,7 @@
 #include "zdict.h"
 
 #define PAGE 4096u
-#define GROUP 4u                /* neighbouring pages sampled together */
+#define GROUP 16u               /* neighbouring pages sampled together */
 #define MAX_PAGES (96u << 10)
 
 static BYTE *g_page;
@@ -98,6 +99,66 @@ static void test(const char *name, int level, unsigned group, const void *dict, 
     ZSTD_freeCCtx(c); ZSTD_freeDCtx(d); ZSTD_freeCDict(cd); ZSTD_freeDDict(dd);
 }
 
+static int by_hash(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+
+/* Pages with the same contents as another one, in the same or another program. */
+static void duplicates(void)
+{
+    uint64_t *h = (uint64_t *)malloc(g_n * sizeof *h);
+    size_t i, k, same = 0;
+    for (i = 0; i < g_n; i++) { const uint64_t *p = (const uint64_t *)(g_page + i * PAGE); h[i] = 14695981039346656037ull; for (k = 0; k < PAGE / 8; k++) h[i] = (h[i] ^ p[k]) * 1099511628211ull, h[i] ^= h[i] >> 29; }
+    qsort(h, g_n, sizeof *h, by_hash);
+    for (i = 1; i < g_n; i++) same += h[i] == h[i - 1];
+    printf("identical to another sampled page: %.1f%% (a lower limit: only a part of memory is sampled)\n", 100.0 * same / g_n);
+    free(h);
+}
+
+/* What is worth doing with memory that has been out for a while? Trains on every
+ * second group and measures on the others, as a dictionary renewed while the
+ * same programs run; "early" is trained on the first processes only. */
+static void ideas(void)
+{
+    BYTE *all = g_page, *a = (BYTE *)VirtualAlloc(NULL, g_n * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), *b;
+    size_t n = g_n, half = n / GROUP / 2 * GROUP, early, i, d, d2, cap = 64 << 10, *sizes = (size_t *)malloc(n * sizeof *sizes), train;
+    void *renewed = malloc(cap), *first = malloc(cap), *big = malloc(110 << 10);
+    if (!a || !sizes || !renewed || !first || !big) return;
+    b = a + half * PAGE;
+    for (i = 0; i < half; i++) {
+        size_t g = i / GROUP * 2 * GROUP + i % GROUP;
+        memcpy(a + i * PAGE, all + g * PAGE, PAGE);
+        memcpy(b + i * PAGE, all + (g + GROUP) * PAGE, PAGE);
+    }
+    for (i = 0; i < n; i++) sizes[i] = PAGE;
+    for (early = GROUP; early < n / 4; early += GROUP) {}
+    train = min(half, 16384);
+    /* spread over all of the training half */
+    { BYTE *t = (BYTE *)VirtualAlloc(NULL, train * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); if (!t) return;
+      for (i = 0; i < train; i++) memcpy(t + i * PAGE, a + i * half / train * PAGE, PAGE);
+      d = ZDICT_trainFromBuffer(renewed, 16 << 10, t, sizes, (unsigned)train);
+      d2 = ZDICT_trainFromBuffer(big, 110 << 10, t, sizes, (unsigned)train);
+      VirtualFree(t, 0, MEM_RELEASE); }
+    i = ZDICT_trainFromBuffer(first, 16 << 10, all, sizes, (unsigned)min(early, 6144));
+    if (ZDICT_isError(d) || ZDICT_isError(d2) || ZDICT_isError(i)) { printf("training failed\n"); return; }
+    printf("early: %zu pages of the first processes; renewed: %zu pages of all\n", (size_t)min(early, 6144), train);
+    g_page = b; g_n = min(half, 24576);
+    test("1, none", 1, 1, NULL, 0, 0);
+    test("1, early 16 KB", 1, 1, first, i, 0);
+    test("1, renewed 16 KB", 1, 1, renewed, d, 0);
+    test("1, renewed 110 KB", 1, 1, big, d2, 0);
+    test("3, renewed 16 KB", 3, 1, renewed, d, 0);
+    test("3, renewed 110 KB", 3, 1, big, d2, 0);
+    test("1, 16 KB pieces", 1, 4, renewed, d, 0);
+    test("3, 16 KB pieces, 110 KB", 3, 4, big, d2, 0);
+    test("1, 64 KB pieces", 1, 16, renewed, d, 0);
+    test("3, 64 KB pieces, 110 KB", 3, 16, big, d2, 0);
+    g_n = min(half, 8192);
+    test("(fewer pages) 1, renewed", 1, 1, renewed, d, 0);
+    test("9, renewed 110 KB", 9, 1, big, d2, 0);
+    test("15, renewed 110 KB", 15, 1, big, d2, 0);
+    test("9, 64 KB pieces, 110 KB", 9, 16, big, d2, 0);
+    g_page = all; g_n = n;
+}
+
 int main(int argc, char **argv)
 {
     HANDLE s, t;
@@ -134,6 +195,7 @@ int main(int argc, char **argv)
     half = g_n / 2 / GROUP * GROUP;
     while (half < g_n && half && g_proc[half / GROUP] == g_proc[half / GROUP - 1]) half += GROUP;
     printf("%zu pages, %.0f%% of all sampled are filled with one value\n", g_n, 100.0 * g_fill / (g_seen ? g_seen : 1));
+    if (argc > 2 && !strcmp(argv[2], "ideas")) { if (g_n < 16384) return 1; duplicates(); ideas(); return 0; }
     if (half < 1024 || g_n - half < 1024) return 1;
     for (i = 0; i < ARRAYSIZE(levels); i++) { sprintf(name, "level %d", levels[i]); test(name, levels[i], 1, NULL, 0, half); }
     test("level 1, 8 KB", 1, 2, NULL, 0, half);

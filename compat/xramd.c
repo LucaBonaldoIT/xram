@@ -1613,7 +1613,7 @@ static int engine(void)
             g_shared->dropped = n;
             SetEvent(g_maint);
         }
-        if (g_shared->op == OP_DICT) g_shared->dict_result = xr_set_dict(g.store, g_set[S_LEVEL], g_shared->dict, g_shared->dict_bytes);
+        if (g_shared->op == OP_DICT) g_shared->dict_result = xr_set_dict(g.store, g_set[S_LEVEL], 0, g_shared->dict, g_shared->dict_bytes);
         g_shared->op = 0;
         SetEvent(g_done);
     }

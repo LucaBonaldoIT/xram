@@ -28,10 +28,14 @@
 #define GROUPS 4u
 #define STRIPES 1024u
 
+#define DICTS XR_DICTS
+/* ST_ZDICT + n: compressed with dictionary n. */
 enum { ST_EMPTY = 0, ST_FILL, ST_ZSTD, ST_RAW, ST_DROPPED, ST_ZDICT };
 
 /* States whose data is in a block. */
-static int is_object(uint32_t state) { return state == ST_ZSTD || state == ST_RAW || state == ST_ZDICT; }
+static int is_object(uint32_t state) { return state == ST_ZSTD || state == ST_RAW || state >= ST_ZDICT; }
+
+enum { FL_COLD = 1, FL_DONE = 2 };      /* not read since the last look; recompressed already */
 
 typedef struct {
     union {
@@ -39,9 +43,21 @@ typedef struct {
         uint64_t fill;
     } u;
     uint32_t csum;
-    uint16_t state;
+    uint8_t state, flags;
     uint16_t scan;              /* low bits of the scan count when written */
 } entry_t;
+
+/* Pages keep the dictionary they were compressed with, so one that was replaced
+ * stays until no page needs it. users: threads that may be about to use it. */
+typedef struct {
+    const ZSTD_CDict *c, *strong;       /* for the fast level, and for recompressing */
+    const ZSTD_DDict *d;
+    void *mem;                          /* NULL: free */
+    size_t bytes;
+    uint32_t serial;
+    volatile LONG users;
+    volatile LONG64 pages;
+} dict_t;
 
 typedef struct {
     uint8_t *mem;               /* NULL while the descriptor is free */
@@ -75,10 +91,9 @@ struct xr_store {
 
     size_t table_bytes, blocks_bytes;
 
-    const ZSTD_CDict *volatile cdict;   /* set once, and last */
-    const ZSTD_DDict *ddict;
-    void *dict_mem;
-    size_t dict_bytes;
+    dict_t dict[DICTS];
+    volatile LONG dict_now;             /* the one for new pages, or -1 */
+    uint32_t dict_serial;
     xr_stats st;
 };
 
@@ -87,8 +102,9 @@ struct xr_worker {
     ZSTD_DCtx *dctx;
     size_t cbytes, dbytes;
     void *cmem, *dmem;
-    const ZSTD_CDict *cdict;    /* the one cctx refers to */
-    void *unused;               /* keeps the size a multiple of 16 */
+    uint32_t serial;            /* the dictionary cctx refers to, 0 for none */
+    uint32_t strong;            /* compresses with the slower level */
+    uint64_t unused;            /* keeps the size a multiple of 16 */
     __declspec(align(16)) uint8_t page[XR_PAGE];
     __declspec(align(16)) uint8_t obj[XR_PAGE];
 };
@@ -272,9 +288,52 @@ static void entry_count(xr_store *z, const entry_t *e, int64_t d)
     switch (e->state) {
     case ST_FILL: xr_add64(&z->st.pages_fill, d); break;
     case ST_RAW:  xr_add64(&z->st.pages_raw, d); xr_add64(&z->st.compr_bytes, d * XR_PAGE); break;
-    case ST_ZDICT:
-    case ST_ZSTD: xr_add64(&z->st.pages_zstd, d); xr_add64(&z->st.compr_bytes, d * e->u.o.size); break;
+    case ST_EMPTY:
+    case ST_DROPPED: break;
+    default:
+        if (e->state >= ST_ZDICT) xr_add64(&z->dict[e->state - ST_ZDICT].pages, d);
+        xr_add64(&z->st.pages_zstd, d);
+        xr_add64(&z->st.compr_bytes, d * e->u.o.size);
     }
+}
+
+/* ---- dictionaries ------------------------------------------------------ */
+
+/* The current dictionary, safe to use until dict_leave. */
+static int dict_enter(xr_store *z)
+{
+    for (;;) {
+        LONG i = InterlockedCompareExchange(&z->dict_now, 0, 0);
+        if (i < 0) return -1;
+        InterlockedIncrement(&z->dict[i].users);
+        if (InterlockedCompareExchange(&z->dict_now, 0, 0) == i) return i;
+        InterlockedDecrement(&z->dict[i].users);        /* replaced in the meantime */
+    }
+}
+static void dict_leave(xr_store *z, int i) { if (i >= 0) InterlockedDecrement(&z->dict[i].users); }
+
+/* May dictionary i go? Writers enter only the current one, and count their page
+ * before they leave. Readers enter while a page that needs it exists. So: no
+ * writer left, then no page left, then no reader left. */
+static int dict_unused(xr_store *z, int i)
+{
+    dict_t *d = &z->dict[i];
+    return InterlockedCompareExchange(&z->dict_now, 0, 0) != i && !InterlockedCompareExchange(&d->users, 0, 0) &&
+           !InterlockedCompareExchange64(&d->pages, 0, 0) && !InterlockedCompareExchange(&d->users, 0, 0);
+}
+
+/* Compress w->page into w->obj. Returns the state, and the size in *n. */
+static uint8_t compress(xr_store *z, xr_worker *w, int dict, size_t *n)
+{
+    uint32_t serial = dict < 0 ? 0 : z->dict[dict].serial;
+    if (w->serial != serial) {
+        ZSTD_CCtx_refCDict(w->cctx, dict < 0 ? NULL : w->strong && z->dict[dict].strong ? z->dict[dict].strong : z->dict[dict].c);
+        w->serial = serial;
+    }
+    *n = ZSTD_compress2(w->cctx, w->obj, XR_MAX_OBJ, w->page, XR_PAGE);
+    if (!ZSTD_isError(*n) && *n) return (uint8_t)(dict < 0 ? ST_ZSTD : ST_ZDICT + dict);
+    *n = XR_PAGE;
+    return ST_RAW;
 }
 
 /* Release what an entry that was just replaced referred to. Until then, the
@@ -315,7 +374,7 @@ int xr_store_page(xr_store *z, xr_worker *w, uint64_t page, const void *src)
     const uint8_t *data;
     uint8_t *dst;
     xr_irql_t q;
-    int ok;
+    int ok, dict;
 
     if (page >= z->pages) return XR_RANGE;
     xr_add64(&z->st.stores, 1);
@@ -332,19 +391,11 @@ int xr_store_page(xr_store *z, xr_worker *w, uint64_t page, const void *src)
         return XR_OK;
     }
 
-    if (w->cdict != z->cdict) {
-        w->cdict = z->cdict;
-        ZSTD_CCtx_refCDict(w->cctx, w->cdict);
-    }
-    n = ZSTD_compress2(w->cctx, w->obj, XR_MAX_OBJ, w->page, XR_PAGE);
-    if (ZSTD_isError(n) || n == 0) {
-        e.state = ST_RAW;
-        n = XR_PAGE;
-        data = w->page;
-    } else {
-        e.state = w->cdict ? ST_ZDICT : ST_ZSTD;
-        data = w->obj;
-    }
+    dict = dict_enter(z);
+    e.state = compress(z, w, dict, &n);
+    data = e.state == ST_RAW ? w->page : w->obj;
+    xr_add64(&z->st.new_pages, 1);
+    xr_add64(&z->st.new_bytes, (int64_t)n);
     e.u.o.size = (uint16_t)n;
     ci = entry_cls(z, &e);
 
@@ -352,6 +403,7 @@ int xr_store_page(xr_store *z, xr_worker *w, uint64_t page, const void *src)
     ok = slot_alloc(z, ci, (uint32_t)page, &id, &slot);
     xr_unlock(&z->cls[ci].lock, q);
     if (!ok) {
+        dict_leave(z, dict);
         xr_add64(&z->st.err_nomem, 1);
         return XR_NOMEM;
     }
@@ -361,7 +413,104 @@ int xr_store_page(xr_store *z, xr_worker *w, uint64_t page, const void *src)
     if (e.state != ST_RAW) dst += HDR;
     memcpy(dst, data, n);
     entry_replace(z, page, &e);
+    dict_leave(z, dict);
     return XR_OK;
+}
+
+/* Copy the stored data of an entry out (stripe lock held). Its dictionary, if
+ * any, is entered: decompress leaves it. */
+static void copy_out(xr_store *z, xr_worker *w, uint64_t page, const entry_t *e)
+{
+    const block_t *b;
+    const uint8_t *p;
+    if (!is_object(e->state)) return;
+    if (e->u.o.block >= z->max_blocks) xr_panic("entry", page, e->u.o.block);
+    b = &z->blocks[e->u.o.block];
+    if (!b->mem || b->cls != entry_cls(z, e) || e->u.o.slot >= z->cls[b->cls].slots ||
+        owner_get(z, b, e->u.o.slot) != (uint32_t)page)
+        xr_panic("entry owner", page, e->u.o.block);
+    p = slot_ptr(z, b, e->u.o.slot);
+    if (e->state != ST_RAW) memcpy(w->obj, p + HDR, e->u.o.size);
+    else memcpy(w->page, p, XR_PAGE);
+    if (e->state >= ST_ZDICT) InterlockedIncrement(&z->dict[e->state - ST_ZDICT].users);
+}
+
+/* From w->obj into w->page. Returns 0 if the data is damaged. */
+static int decompress(xr_store *z, xr_worker *w, uint64_t page, const entry_t *e)
+{
+    size_t n = XR_PAGE;
+    if (e->state == ST_ZSTD) n = ZSTD_decompressDCtx(w->dctx, w->page, XR_PAGE, w->obj, e->u.o.size);
+    else if (e->state >= ST_ZDICT) {
+        n = ZSTD_decompress_usingDDict(w->dctx, w->page, XR_PAGE, w->obj, e->u.o.size, z->dict[e->state - ST_ZDICT].d);
+        dict_leave(z, e->state - ST_ZDICT);
+    }
+    return n == XR_PAGE && checksum(w->page, page) == e->csum;
+}
+
+int xr_recompress(xr_store *z, xr_worker *w, uint64_t page, int retire)
+{
+    xr_lock_t *l;
+    entry_t e, old, *t;
+    xr_irql_t q;
+    uint32_t ci, id, slot;
+    size_t n;
+    int dict, had, ok;
+
+    if (page >= z->pages) return 0;
+    t = &z->table[page];
+    if (!is_object(t->state) || (retire < 0 && (t->flags & FL_DONE))) return 0;
+    l = stripe_of(z, page);
+    q = xr_lock(l);
+    e = *t;
+    if (retire < 0 && is_object(e.state) && !(e.flags & FL_COLD)) {     /* first see whether it stays unused */
+        t->flags |= FL_COLD;
+        xr_unlock(l, q);
+        return 0;
+    }
+    if (!is_object(e.state) || (retire < 0 ? (e.flags & FL_DONE) != 0 : e.state != ST_ZDICT + retire)) { xr_unlock(l, q); return 0; }
+    copy_out(z, w, page, &e);
+    xr_unlock(l, q);
+    if (!decompress(z, w, page, &e)) return 0;          /* whoever reads it gets the error */
+
+    old = e;
+    dict = dict_enter(z);
+    e.state = compress(z, w, dict, &n);
+    e.u.o.size = (uint16_t)n;
+    e.flags |= FL_DONE;
+    ci = entry_cls(z, &e);
+    if (retire < 0 && z->cls[ci].size >= z->cls[entry_cls(z, &old)].size) {
+        /* no gain: only remember that it was tried */
+        q = xr_lock(l);
+        if (!memcmp(t, &old, sizeof old)) t->flags |= FL_DONE;
+        xr_unlock(l, q);
+        dict_leave(z, dict);
+        return 0;
+    }
+    q = xr_lock(&z->cls[ci].lock);
+    ok = slot_alloc(z, ci, (uint32_t)page, &id, &slot);
+    xr_unlock(&z->cls[ci].lock, q);
+    if (!ok) { dict_leave(z, dict); return 0; }
+    e.u.o.block = id;
+    e.u.o.slot = (uint16_t)slot;
+    memcpy(slot_ptr(z, &z->blocks[id], slot) + (e.state != ST_RAW ? HDR : 0), e.state == ST_RAW ? w->page : w->obj, n);
+
+    /* Only if the page was not written, dropped or moved meanwhile. e.scan is
+     * that of the original write, because xr_drop goes by the data's age. */
+    q = xr_lock(l);
+    had = !memcmp(t, &old, sizeof old);
+    if (had) *t = e;
+    xr_unlock(l, q);
+    if (had) {
+        entry_count(z, &e, 1);
+        entry_release(z, page, &old);
+        xr_add64(&z->st.recompressed, 1);
+    } else {
+        q = xr_lock(&z->cls[ci].lock);
+        slot_free(z, ci, id, slot, (uint32_t)page, 0);
+        xr_unlock(&z->cls[ci].lock, q);
+    }
+    dict_leave(z, dict);
+    return had ? (int)old.u.o.size - (int)n : 0;
 }
 
 int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst)
@@ -370,25 +519,14 @@ int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst)
     entry_t e;
     xr_irql_t q;
     uint32_t i;
-    int bad = 0;
 
     if (page >= z->pages) return XR_RANGE;
     xr_add64(&z->st.loads, 1);
     l = stripe_of(z, page);
     q = xr_lock(l);
+    z->table[page].flags &= ~FL_COLD;
     e = z->table[page];
-    if (is_object(e.state)) {
-        const block_t *b;
-        const uint8_t *p;
-        if (e.u.o.block >= z->max_blocks) xr_panic("entry", page, e.u.o.block);
-        b = &z->blocks[e.u.o.block];
-        if (!b->mem || b->cls != entry_cls(z, &e) || e.u.o.slot >= z->cls[b->cls].slots ||
-            owner_get(z, b, e.u.o.slot) != (uint32_t)page)
-            xr_panic("entry owner", page, e.u.o.block);
-        p = slot_ptr(z, b, e.u.o.slot);
-        if (e.state != ST_RAW) memcpy(w->obj, p + HDR, e.u.o.size);
-        else memcpy(w->page, p, XR_PAGE);
-    }
+    copy_out(z, w, page, &e);
     xr_unlock(l, q);
 
     switch (e.state) {
@@ -401,18 +539,10 @@ int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst)
     case ST_FILL:
         for (i = 0; i < XR_PAGE; i += 8) memcpy(w->page + i, &e.u.fill, 8);
         break;
-    case ST_ZSTD:
-        bad = ZSTD_decompressDCtx(w->dctx, w->page, XR_PAGE, w->obj, e.u.o.size) != XR_PAGE;
-        break;
-    case ST_ZDICT:
-        bad = ZSTD_decompress_usingDDict(w->dctx, w->page, XR_PAGE, w->obj, e.u.o.size, z->ddict) != XR_PAGE;
-        break;
-    case ST_RAW:
-        break;
     default:
-        xr_panic("entry state", page, e.state);
+        if (e.state >= ST_ZDICT + DICTS) xr_panic("entry state", page, e.state);
     }
-    if (bad || checksum(w->page, page) != e.csum) {
+    if (!decompress(z, w, page, &e)) {
         xr_add64(&z->st.err_corrupt, 1);
         return XR_CORRUPT;
     }
@@ -581,6 +711,7 @@ int xr_create(xr_store **out, uint64_t pages, uint64_t limit_bytes, uint64_t res
     z = (xr_store *)xr_big_alloc(sizeof *z);
     if (!z) return XR_NOMEM;
     z->pages = pages;
+    z->dict_now = -1;
     /* Enough for every page stored raw, plus 25% for partly filled blocks. */
     z->max_blocks = pages / RAW_SLOTS * 5 / 4 + 1024;
     z->limit_blocks = limit_bytes / XR_BLOCK;
@@ -629,33 +760,62 @@ static int dict_works(xr_worker *w, const ZSTD_CDict *c, const ZSTD_DDict *d, co
     return 1;
 }
 
-int xr_set_dict(xr_store *z, int level, const void *dict, uint32_t n)
+int xr_set_dict(xr_store *z, int level, int strong, const void *dict, uint32_t n)
 {
-    ZSTD_compressionParameters cp = ZSTD_getCParams(level, XR_PAGE, n);
+    ZSTD_compressionParameters cp = ZSTD_getCParams(level, XR_PAGE, n), sp = ZSTD_getCParams(strong ? strong : level, XR_PAGE, n);
     size_t cb = ZSTD_estimateCDictSize_advanced(n, cp, ZSTD_dlm_byRef), db = ZSTD_estimateDDictSize(n, ZSTD_dlm_byRef), copy = (n + 63) & ~63u;
-    const ZSTD_CDict *c;
-    const ZSTD_DDict *d;
+    size_t sb = strong ? ZSTD_estimateCDictSize_advanced(n, sp, ZSTD_dlm_byRef) : 0;
+    dict_t t = { 0 };
     xr_worker *w;
     uint8_t *m;
-    int ok;
+    int ok, i;
     /* A raw buffer would be accepted as well, but bring next to nothing. */
-    if (z->cdict || n < 1024 || n > XR_MAX_DICT || ZSTD_getDictID_fromDict(dict, n) == 0) return XR_RANGE;
+    if (n < 1024 || n > XR_MAX_DICT || ZSTD_getDictID_fromDict(dict, n) == 0) return XR_RANGE;
+    xr_dicts(z);
+    for (i = 0; i < DICTS && z->dict[i].mem; i++) {}
+    if (i == DICTS) return XR_BUSY;
     cb = (cb + 63) & ~(size_t)63;
-    m = (uint8_t *)xr_big_alloc(copy + cb + db);
+    sb = (sb + 63) & ~(size_t)63;
+    t.bytes = copy + cb + sb + db;
+    t.mem = m = (uint8_t *)xr_big_alloc(t.bytes);
     if (!m) return XR_NOMEM;
     memcpy(m, dict, n);
-    c = ZSTD_initStaticCDict(m + copy, cb, m, n, ZSTD_dlm_byRef, ZSTD_dct_fullDict, cp);
-    d = ZSTD_initStaticDDict(m + copy + cb, db, m, n, ZSTD_dlm_byRef, ZSTD_dct_fullDict);
+    t.c = ZSTD_initStaticCDict(m + copy, cb, m, n, ZSTD_dlm_byRef, ZSTD_dct_fullDict, cp);
+    if (strong) t.strong = ZSTD_initStaticCDict(m + copy + cb, sb, m, n, ZSTD_dlm_byRef, ZSTD_dct_fullDict, sp);
+    t.d = ZSTD_initStaticDDict(m + copy + cb + sb, db, m, n, ZSTD_dlm_byRef, ZSTD_dct_fullDict);
     w = xr_worker_create(level);
-    ok = c && d && w && dict_works(w, c, d, m, n);
+    ok = t.c && t.d && w && dict_works(w, t.c, t.d, m, n);
     if (w) xr_worker_destroy(w);
-    if (!ok) { xr_big_free(m, copy + cb + db); return XR_CORRUPT; }
-    z->dict_mem = m;
-    z->dict_bytes = copy + cb + db;
-    z->ddict = d;
-    MemoryBarrier();
-    z->cdict = c;
+    if (ok && strong) {
+        w = xr_worker_create(strong);
+        ok = t.strong && w && dict_works(w, t.strong, t.d, m, n);
+        if (w) xr_worker_destroy(w);
+    }
+    if (!ok) { xr_big_free(m, t.bytes); return XR_CORRUPT; }
+    t.serial = ++z->dict_serial;
+    z->dict[i] = t;
+    InterlockedExchange(&z->dict_now, i);
     return XR_OK;
+}
+
+int xr_dicts(xr_store *z)
+{
+    int i, n = 0;
+    for (i = 0; i < DICTS; i++) {
+        dict_t *d = &z->dict[i];
+        if (!d->mem) continue;
+        if (dict_unused(z, i)) { xr_big_free(d->mem, d->bytes); memset(d, 0, sizeof *d); }
+        else n++;
+    }
+    return n;
+}
+
+int xr_oldest_dict(const xr_store *z)
+{
+    int i, best = -1;
+    for (i = 0; i < DICTS; i++)
+        if (z->dict[i].mem && i != z->dict_now && (best < 0 || z->dict[i].serial < z->dict[best].serial)) best = i;
+    return best;
 }
 
 void xr_destroy(xr_store *z)
@@ -672,7 +832,7 @@ void xr_destroy(xr_store *z)
         memcpy(&z->reserve, mem, sizeof(void *));
         xr_block_free(mem);
     }
-    if (z->dict_mem) xr_big_free(z->dict_mem, z->dict_bytes);
+    for (i = 0; i < DICTS; i++) if (z->dict[i].mem) xr_big_free(z->dict[i].mem, z->dict[i].bytes);
     if (z->table) xr_big_free(z->table, z->table_bytes);
     xr_big_free(z, sizeof *z);
 }
@@ -713,6 +873,8 @@ fail:
     xr_worker_destroy(w);
     return NULL;
 }
+
+void xr_worker_strong(xr_worker *w) { w->strong = 1; }
 
 void xr_worker_destroy(xr_worker *w)
 {

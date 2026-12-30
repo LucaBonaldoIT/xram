@@ -87,13 +87,13 @@ static void t_dict(void)
     CHECK(w && w2); CHECK(xr_create(&z, 20000, 0, 1 << 20) == XR_OK);
     for (i = 0; i < 10000; i++) { gen(a, i); CHECK(xr_store_page(z, w, i, a) == XR_OK); }
     memset(junk, 'x', sizeof junk);
-    CHECK(xr_set_dict(z, 1, junk, sizeof junk) != XR_OK);       /* not a dictionary */
-    CHECK(xr_set_dict(z, 1, dict, 100) != XR_OK);
-    CHECK(xr_set_dict(z, 1, dict, 60000) != XR_OK);
+    CHECK(xr_set_dict(z, 1, 0, junk, sizeof junk) != XR_OK);       /* not a dictionary */
+    CHECK(xr_set_dict(z, 1, 0, dict, 100) != XR_OK);
+    CHECK(xr_set_dict(z, 1, 0, dict, 60000) != XR_OK);
     for (i = 0; i < 64; i++) junk[i] = dict[i];
-    CHECK(xr_set_dict(z, 1, junk, sizeof junk) != XR_OK);       /* damaged */
-    CHECK(xr_set_dict(z, 1, dict, (uint32_t)n) == XR_OK);
-    CHECK(xr_set_dict(z, 1, dict, (uint32_t)n) != XR_OK);       /* only once */
+    CHECK(xr_set_dict(z, 1, 0, junk, sizeof junk) != XR_OK);       /* damaged */
+    CHECK(xr_set_dict(z, 1, 0, dict, (uint32_t)n) == XR_OK);
+    CHECK(xr_dicts(z) == 1);
     xr_get_stats(z, &s0);
     for (i = 10000; i < 20000; i++) { gen(a, i); CHECK(xr_store_page(z, i & 1 ? w : w2, i, a) == XR_OK); }
     xr_get_stats(z, &s1);
@@ -197,6 +197,63 @@ static void t_threads(int seconds)
     CHECK(!st.err_corrupt && !st.err_nomem);
     printf("threads: %lld ops in %d s, %lld blocks compacted, no wrong data\n", g_ops, seconds, st.compacted);
     xr_destroy(g_z);
+}
+
+/* Dictionaries that come and go, and pages compressed again, while pages are
+ * read, written, moved and discarded. */
+static uint8_t g_dicts[4][16384];
+static uint32_t g_dict_n[4];
+static volatile LONG64 g_swaps, g_again, g_busy;
+static void train_dicts(void)
+{
+    uint8_t *t = malloc(1024 * 4096); size_t *sizes = malloc(1024 * sizeof *sizes); uint64_t i; int k;
+    for (k = 0; k < 4; k++) {
+        size_t n;
+        for (i = 0; i < 1024; i++) { gen(t + i * 4096, i * 8 + 3 + (i + k) % 5 + k * 1000); sizes[i] = 4096; }
+        n = ZDICT_trainFromBuffer(g_dicts[k], (size_t)4096 << (k & 1 ? 2 : 1), t, sizes, 1024);
+        CHECK(!ZDICT_isError(n)); g_dict_n[k] = (uint32_t)n;
+    }
+    free(t); free(sizes);
+}
+static DWORD WINAPI swapper(void *arg)
+{
+    int i, r;
+    for (i = 0; !g_stop; i++) {
+        r = xr_set_dict(g_z, 1, 9, g_dicts[i % 4], g_dict_n[i % 4]);
+        CHECK(r == XR_OK || r == XR_BUSY);
+        if (r == XR_OK) InterlockedIncrement64(&g_swaps); else InterlockedIncrement64(&g_busy);
+        Sleep(i % 7);
+    }
+    (void)arg; return 0;
+}
+static DWORD WINAPI again(void *arg)
+{
+    xr_worker *w = xr_worker_create(9); uint64_t p; int k;
+    CHECK(w); xr_worker_strong(w);
+    for (k = 0; !g_stop; k++) {
+        int old = k & 1 ? -1 : xr_oldest_dict(g_z);
+        for (p = 0; p < TPAGES && !g_stop; p++) if (xr_recompress(g_z, w, p, old) > 0) InterlockedIncrement64(&g_again);
+    }
+    (void)arg; xr_worker_destroy(w); return 0;
+}
+static void t_dict_threads(int seconds)
+{
+    LONG64 base = g_live;
+    HANDLE h[11]; int i; xr_stats st; uint64_t p;
+    train_dicts(); g_stop = 0; g_ops = 0;
+    CHECK(xr_create(&g_z, TPAGES, 0, 1 << 20) == XR_OK);
+    for (i = 0; i < 8; i++) h[i] = CreateThread(0, 0, hammer, (void *)(uintptr_t)i, 0, 0);
+    h[8] = CreateThread(0, 0, compactor, 0, 0, 0);
+    h[9] = CreateThread(0, 0, swapper, 0, 0, 0);
+    h[10] = CreateThread(0, 0, again, 0, 0, 0);
+    Sleep(seconds * 1000); g_stop = 1;
+    WaitForMultipleObjects(11, h, TRUE, INFINITE);
+    CHECK(xr_test_check(g_z)); xr_get_stats(g_z, &st);
+    CHECK(!st.err_corrupt && !st.err_nomem && g_swaps > 8 && g_again > 0);
+    for (p = 0; p < TPAGES; p++) xr_discard(g_z, p, 1);
+    CHECK(xr_dicts(g_z) == 1);                                  /* only the current one is left */
+    printf("dictionaries: %lld replaced, %lld refused, %lld pages made smaller, %lld ops, no wrong data\n", g_swaps, g_busy, g_again, g_ops);
+    xr_destroy(g_z); CHECK(g_live == base);
 }
 
 /* Deepest stack use, found by painting the stack below a call. */
@@ -324,8 +381,8 @@ int main(int argc, char **argv)
     int i;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 3 && !strcmp(argv[1], "drop")) { t_drop(); t_drop_threads(atoi(argv[2])); CHECK(g_live == 0); printf("ALL PASSED\n"); return 0; }
-    if (argc == 2 && !strcmp(argv[1], "dict")) { t_dict(); printf("ALL PASSED\n"); return 0; }
-    t_basic(); t_dict(); t_nomem(); t_corrupt(); t_stack(); t_drop(); t_threads(argc > 1 ? atoi(argv[1]) : 5); t_drop_threads(argc > 1 ? atoi(argv[1]) : 5);
+    if (argc == 2 && !strcmp(argv[1], "dict")) { t_dict(); t_dict_threads(5); printf("ALL PASSED\n"); return 0; }
+    t_basic(); t_dict(); t_nomem(); t_corrupt(); t_stack(); t_drop(); t_threads(argc > 1 ? atoi(argv[1]) : 5); t_drop_threads(argc > 1 ? atoi(argv[1]) : 5); t_dict_threads(argc > 1 ? atoi(argv[1]) : 5);
     for (i = 2; i < argc; i++) bench(argv[i]);
     CHECK(g_live == 0);
     printf("ALL PASSED\n");

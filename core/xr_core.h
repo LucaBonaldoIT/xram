@@ -15,7 +15,7 @@
 #define XR_PAGE 4096u
 #define XR_BLOCK 65536u
 
-enum { XR_OK = 0, XR_NOMEM = 1, XR_CORRUPT = 2, XR_RANGE = 3, XR_DROPPED = 4 };
+enum { XR_OK = 0, XR_NOMEM = 1, XR_CORRUPT = 2, XR_RANGE = 3, XR_DROPPED = 4, XR_BUSY = 5 };
 
 typedef struct xr_store xr_store;
 typedef struct xr_worker xr_worker;
@@ -40,6 +40,9 @@ typedef struct {
     int64_t dropped;        /* stale pages released by xr_drop */
     int64_t dropped_reads;
     int64_t err_dropped;    /* those that were in use: must stay 0 */
+    int64_t new_pages;      /* compressed since the start, and their size: what */
+    int64_t new_bytes;      /*   new data compresses to, unlike the totals above */
+    int64_t recompressed;
 } xr_stats;
 
 /* limit_bytes 0 = unlimited. reserve_bytes is allocated up front. */
@@ -56,9 +59,20 @@ int xr_load_page(xr_store *z, xr_worker *w, uint64_t page, void *dst);
 int xr_discard(xr_store *z, uint64_t page, uint64_t count);
 
 /* From now on, compress with this zstd dictionary (made by ZDICT). Pages stored
- * before stay as they are. Can be done once. */
+ * before stay as they are, and keep theirs. strong: level for xr_recompress, or
+ * 0. XR_BUSY: all places are taken by dictionaries that pages still need. Only
+ * one thread at a time may call this and the next two. */
 #define XR_MAX_DICT 32768u
-int xr_set_dict(xr_store *z, int level, const void *dict, uint32_t n);
+#define XR_DICTS 8
+int xr_set_dict(xr_store *z, int level, int strong, const void *dict, uint32_t n);
+int xr_dicts(xr_store *z);                      /* frees unused ones; how many are left */
+int xr_oldest_dict(const xr_store *z);          /* number of the oldest replaced one, or -1 */
+
+/* Compress a stored page again, with the current dictionary and the worker's
+ * level. retire < 0: if it was not read between two calls, and once at most;
+ * otherwise: if it still uses that dictionary. Returns the bytes saved. */
+int xr_recompress(xr_store *z, xr_worker *w, uint64_t page, int retire);
+void xr_worker_strong(xr_worker *w);            /* use the dictionary's strong level */
 
 /* Releasing pages whose owner no longer needs them, but never said so:
  *   scan = xr_scan_begin(z);

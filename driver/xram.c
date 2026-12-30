@@ -195,7 +195,7 @@ static VOID process_service(PVOID ext, PVOID irp_)
         xram_dict *d = (xram_dict *)r;
         if (d->magic != XRAM_DICT_MAGIC || d->bytes > XRAM_DICT_MAX) goto out;
         KeWaitForSingleObject(&a->map_lock, Executive, KernelMode, FALSE, NULL);
-        d->result = (ULONG)xr_set_dict(a->store, 1, d->data, d->bytes);
+        d->result = (ULONG)xr_set_dict(a->store, 1, 0, d->data, d->bytes);
         KeReleaseMutex(&a->map_lock, FALSE);
         irp->IoStatus.Information = sizeof *d;
         st = STATUS_SUCCESS;
