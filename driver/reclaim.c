@@ -8,7 +8,7 @@
  * "allocated" and one for "reserved". Its place differs between builds, and
  * reading it wrongly would destroy live data. Therefore:
  *
- * - it is only read on builds listed below, recognised by the kernel image;
+ * - it is only read on builds listed in layouts.h, recognised by the kernel image;
  * - it is copied under Windows' own lock for it, together with the free count;
  * - the copy must agree with that count exactly, or nothing is released;
  * - a page must be neither allocated nor reserved;
@@ -16,22 +16,12 @@
  *
  * Offsets come from Microsoft's public symbols for each build. */
 #include "reclaim.h"
+#include "layouts.h"
 
 NTSYSAPI PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base);
 
-typedef struct {
-    ULONG time, image_size;             /* from the PE header of the kernel */
-    ULONG partition;                    /* MiSystemPartition */
-    ULONG count, files;                 /* Vp.NumberOfPagingFiles, Vp.PagingFile */
-    ULONG size, free, name, bitmaps, flags, lock;   /* in _MMPAGING_FILE */
-    USHORT special;                     /* flags of files that are not plain pagefiles */
-    ULONG allocated, reserved;          /* _RTL_BITMAP in _MI_PAGING_FILE_SPACE_BITMAPS */
-} layout;
-
-static const layout g_layouts[] = {
-    /* 10.0.26100.9457 */
-    { 0xFDA9ED74, 0x01450000, 0xE38D40, 0x4858, 0x4860, 0x00, 0x0C, 0x40, 0x50, 0xAC, 0xC8, 0x0850, 0x08, 0x18 },
-};
+typedef xram_layout layout;
+static const layout g_layouts[] = { XRAM_LAYOUTS };
 
 static const layout *find_layout(UCHAR **base, xram_reclaim *r)
 {

@@ -1,20 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Luca Bonaldo */
 /* xramctl: installs xram, puts a pagefile on it at every boot, shows its state. */
-#define UNICODE
-#define _UNICODE
-#define _CRT_SECURE_NO_WARNINGS
-#include "../core/xr_core.h"    /* includes windows.h */
-#include "../driver/xram_ioctl.h"
+#include "swap.h"
 #include <winioctl.h>
 #include <ntddscsi.h>
-#include <winternl.h>
 #include <setupapi.h>
 #include <newdev.h>
-#include <wtsapi32.h>
-#include <objbase.h>
-#include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 
@@ -22,61 +13,7 @@
 #define HWID L"Root\\xram"
 #define DRV_PARAMS L"SYSTEM\\CurrentControlSet\\Services\\xram\\Parameters"
 
-static FILE *g_log;             /* set when running as a service */
-
-static void say(const wchar_t *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    vfwprintf(g_log ? g_log : stdout, fmt, ap);
-    va_end(ap);
-    fputwc(L'\n', g_log ? g_log : stdout);
-    fflush(g_log ? g_log : stdout);
-}
-
-static int fail(const wchar_t *what)
-{
-    DWORD e = GetLastError();
-    wchar_t msg[256] = L"";
-    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, msg, 256, NULL);
-    msg[wcscspn(msg, L"\r\n")] = 0;
-    say(L"error: %s: %s (%lu)", what, msg, e);
-    return 1;
-}
-
-/* ---- finding the disk --------------------------------------------------- */
-
-static HANDLE open_disk(int n, DWORD access)
-{
-    wchar_t p[64];
-    swprintf(p, 64, L"\\\\.\\PhysicalDrive%d", n);
-    return CreateFileW(p, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-}
-
-static int is_xram(HANDLE h)
-{
-    STORAGE_PROPERTY_QUERY q = { StorageDeviceProperty, PropertyStandardQuery };
-    __declspec(align(8)) char b[1024] = { 0 };
-    STORAGE_DEVICE_DESCRIPTOR *d = (STORAGE_DEVICE_DESCRIPTOR *)b;
-    DWORD n;
-    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, b, sizeof b - 1, &n, NULL)) return 0;
-    return d->VendorIdOffset && d->ProductIdOffset && !strncmp(b + d->VendorIdOffset, "XRAM", 4) &&
-           !strncmp(b + d->ProductIdOffset, "Compressed RAM", 14);
-}
-
-static int find_disk(void)
-{
-    int i;
-    for (i = 0; i < 64; i++) {
-        HANDLE h = open_disk(i, 0);
-        int yes;
-        if (h == INVALID_HANDLE_VALUE) continue;
-        yes = is_xram(h);
-        CloseHandle(h);
-        if (yes) return i;
-    }
-    return -1;
-}
+static HANDLE g_stop;
 
 /* The adapter the disk belongs to; it takes our own requests. */
 static HANDLE open_adapter(int disk)
@@ -116,157 +53,12 @@ static int get_stats(int disk, xr_stats *st)
     return 1;
 }
 
-/* ---- pagefile ----------------------------------------------------------- */
-
-/* Volume name without the trailing backslash, or 0 if there is none yet. */
-static int find_volume(int disk, wchar_t *out, DWORD cch)
-{
-    wchar_t v[MAX_PATH];
-    HANDLE f = FindFirstVolumeW(v, MAX_PATH);
-    int found = 0;
-    if (f == INVALID_HANDLE_VALUE) return 0;
-    do {
-        VOLUME_DISK_EXTENTS e;
-        DWORD n;
-        HANDLE h;
-        size_t len = wcslen(v);
-        if (len && v[len - 1] == L'\\') v[len - 1] = 0;
-        h = CreateFileW(v, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &e, sizeof e, &n, NULL) &&
-            e.NumberOfDiskExtents == 1 && e.Extents[0].DiskNumber == (DWORD)disk) {
-            wcsncpy(out, v, cch - 1);
-            out[cch - 1] = 0;
-            found = 1;
-        }
-        CloseHandle(h);
-    } while (!found && FindNextVolumeW(f, v, MAX_PATH));
-    FindVolumeClose(f);
-    return found;
-}
-
-static int partition(int disk)
-{
-    HANDLE h = open_disk(disk, GENERIC_READ | GENERIC_WRITE);
-    GET_LENGTH_INFORMATION len;
-    CREATE_DISK cd = { PARTITION_STYLE_GPT };
-    DRIVE_LAYOUT_INFORMATION_EX l = { 0 };
-    static const GUID basic = { 0xebd0a0a2, 0xb9e5, 0x4433, { 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7 } };
-    const DWORD mb = 1 << 20;
-    BYTE *buf;
-    DWORD n, i;
-    int rc = 1;
-
-    if (h == INVALID_HANDLE_VALUE) return fail(L"open disk");
-    buf = (BYTE *)VirtualAlloc(NULL, mb, MEM_COMMIT, PAGE_READWRITE);
-    /* Never write to a disk that is not ours or that holds anything. */
-    if (!buf || !is_xram(h) || !ReadFile(h, buf, mb, &n, NULL) || n != mb) { fail(L"check disk"); goto out; }
-    for (i = 0; i < mb; i++) if (buf[i]) { say(L"error: the xram disk is not empty"); goto out; }
-    if (!DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &len, sizeof len, &n, NULL)) { fail(L"disk size"); goto out; }
-    CoCreateGuid(&cd.Gpt.DiskId);
-    cd.Gpt.MaxPartitionCount = 128;
-    if (!DeviceIoControl(h, IOCTL_DISK_CREATE_DISK, &cd, sizeof cd, NULL, 0, &n, NULL)) { fail(L"initialise disk"); goto out; }
-    l.PartitionStyle = PARTITION_STYLE_GPT;
-    l.PartitionCount = 1;
-    l.Gpt.DiskId = cd.Gpt.DiskId;
-    l.Gpt.StartingUsableOffset.QuadPart = mb;
-    l.Gpt.UsableLength.QuadPart = len.Length.QuadPart - 2 * (LONGLONG)mb;
-    l.Gpt.MaxPartitionCount = 128;
-    l.PartitionEntry[0].PartitionStyle = PARTITION_STYLE_GPT;
-    l.PartitionEntry[0].StartingOffset.QuadPart = mb;
-    l.PartitionEntry[0].PartitionLength.QuadPart = len.Length.QuadPart - 2 * (LONGLONG)mb;
-    l.PartitionEntry[0].PartitionNumber = 1;
-    l.PartitionEntry[0].RewritePartition = TRUE;
-    l.PartitionEntry[0].Gpt.PartitionType = basic;
-    CoCreateGuid(&l.PartitionEntry[0].Gpt.PartitionId);
-    l.PartitionEntry[0].Gpt.Attributes = GPT_BASIC_DATA_ATTRIBUTE_NO_DRIVE_LETTER;
-    wcscpy(l.PartitionEntry[0].Gpt.Name, L"xram");
-    if (!DeviceIoControl(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &l, sizeof l, NULL, 0, &n, NULL)) { fail(L"create partition"); goto out; }
-    DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &n, NULL);
-    rc = 0;
-out:
-    if (buf) VirtualFree(buf, 0, MEM_RELEASE);
-    CloseHandle(h);
-    return rc;
-}
-
-static int run(wchar_t *cmd)
-{
-    STARTUPINFOW si = { sizeof si };
-    PROCESS_INFORMATION pi;
-    DWORD code = 1;
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return fail(cmd);
-    if (WaitForSingleObject(pi.hProcess, 120000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int)code;
-}
-
-static int enable_privilege(const wchar_t *name)
-{
-    HANDLE t;
-    TOKEN_PRIVILEGES p = { 1 };
-    BOOL ok;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) return 0;
-    p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    ok = LookupPrivilegeValueW(NULL, name, &p.Privileges[0].Luid) && AdjustTokenPrivileges(t, FALSE, &p, 0, NULL, NULL) &&
-         GetLastError() == ERROR_SUCCESS;
-    CloseHandle(t);
-    return ok;
-}
-
-typedef NTSTATUS(NTAPI *create_paging_file_t)(PUNICODE_STRING, PLARGE_INTEGER, PLARGE_INTEGER, ULONG);
-
-static int swap_on(void)
-{
-    wchar_t vol[MAX_PATH], path[MAX_PATH + 32], cmd[MAX_PATH + 96], fs[32] = L"", sys[MAX_PATH];
-    ULARGE_INTEGER avail;
-    LARGE_INTEGER size;
-    UNICODE_STRING us;
-    NTSTATUS st;
-    create_paging_file_t create;
-    int disk = -1, i;
-
-    for (i = 0; i < 120 && (disk = find_disk()) < 0; i++) Sleep(500);
-    if (disk < 0) { say(L"error: no xram disk found; is the driver running?"); return 1; }
-    if (!find_volume(disk, vol, MAX_PATH)) {
-        if (partition(disk)) return 1;
-        for (i = 0; i < 60 && !find_volume(disk, vol, MAX_PATH); i++) Sleep(500);
-        if (i == 60) { say(L"error: Windows did not create a volume on the xram disk"); return 1; }
-    }
-    swprintf(path, MAX_PATH + 32, L"%s\\", vol);
-    if (!GetVolumeInformationW(path, NULL, 0, NULL, NULL, NULL, fs, 32) || wcscmp(fs, L"NTFS")) {
-        GetSystemDirectoryW(sys, MAX_PATH);
-        swprintf(cmd, MAX_PATH + 96, L"\"%s\\format.com\" %s /FS:NTFS /A:4096 /V:XRAM /Q /Y", sys, vol);
-        i = run(cmd);
-        if (i) { say(L"error: format failed (%d)", i); return 1; }
-    }
-    if (!GetDiskFreeSpaceExW(path, &avail, NULL, NULL)) return fail(L"free space");
-    size.QuadPart = (LONGLONG)(avail.QuadPart - (8 << 20)) & ~0xFFFFFll;
-    if (size.QuadPart < 16 << 20) { say(L"The xram pagefile already exists."); return 0; }
-    if (!enable_privilege(SE_CREATE_PAGEFILE_NAME)) return fail(L"pagefile privilege (run as administrator)");
-    create = (create_paging_file_t)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreatePagingFile");
-    if (!create) return fail(L"NtCreatePagingFile");
-    swprintf(path, MAX_PATH + 32, L"\\??\\%s\\pagefile.sys", vol + 4); /* skip \\?\ */
-    us.Buffer = path;
-    us.Length = (USHORT)(wcslen(path) * 2);
-    us.MaximumLength = us.Length + 2;
-    /* Full size at once: free pages cost nothing, and programs are refused
-     * memory while Windows is still busy growing a pagefile. */
-    st = create(&us, &size, &size, 0);
-    if (st < 0) { say(L"error: NtCreatePagingFile failed: 0x%08lX", (unsigned long)st); return 1; }
-    say(L"Swap is on: %lld MB on xram disk %d", size.QuadPart >> 20, disk);
-    return 0;
-}
-
 /* ---- releasing free pages ------------------------------------------------ */
 
 /* The driver finds out which pagefile pages are free (driver/reclaim.c). It
  * needs to know where the pagefile is on the disk. A pagefile in use cannot be
  * opened, but NTFS describes it when asked about the whole volume. */
 
-#define LAYOUT_BUF (1u << 20)
 
 typedef struct {
     HANDLE adapter, volume;
@@ -304,55 +96,6 @@ static void reclaim_close(reclaimer *c)
 }
 
 /* Read the extents of pagefile.sys into c->r.run. */
-static int find_runs(reclaimer *c)
-{
-    static const wchar_t want[] = L"pagefile.sys";
-    QUERY_FILE_LAYOUT_INPUT in = { 0 };
-    DWORD n;
-    in.Flags = QUERY_FILE_LAYOUT_RESTART | QUERY_FILE_LAYOUT_INCLUDE_NAMES | QUERY_FILE_LAYOUT_INCLUDE_STREAMS |
-               QUERY_FILE_LAYOUT_INCLUDE_EXTENTS | QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED;
-    in.FilterType = QUERY_FILE_LAYOUT_FILTER_TYPE_NONE;
-    c->r.runs = 0;
-    for (; DeviceIoControl(c->volume, FSCTL_QUERY_FILE_LAYOUT, &in, sizeof in, c->buf, LAYOUT_BUF, &n, NULL); in.Flags &= ~QUERY_FILE_LAYOUT_RESTART) {
-        QUERY_FILE_LAYOUT_OUTPUT *o = (QUERY_FILE_LAYOUT_OUTPUT *)c->buf;
-        FILE_LAYOUT_ENTRY *f = (FILE_LAYOUT_ENTRY *)(c->buf + o->FirstFileOffset);
-        DWORD k;
-        for (k = 0; k < o->FileEntryCount; k++, f = (FILE_LAYOUT_ENTRY *)((BYTE *)f + f->NextFileOffset)) {
-            FILE_LAYOUT_NAME_ENTRY *m = (FILE_LAYOUT_NAME_ENTRY *)((BYTE *)f + f->FirstNameOffset);
-            STREAM_LAYOUT_ENTRY *s = (STREAM_LAYOUT_ENTRY *)((BYTE *)f + f->FirstStreamOffset);
-            int match = 0;
-            while (f->FirstNameOffset) {
-                /* 5 is the root directory of an NTFS volume */
-                if ((m->ParentFileReferenceNumber & 0xFFFFFFFFFFFFull) == 5 && m->FileNameLength == sizeof want - 2 &&
-                    !_wcsnicmp(m->FileName, want, ARRAYSIZE(want) - 1)) match = 1;
-                if (!m->NextNameOffset) break;
-                m = (FILE_LAYOUT_NAME_ENTRY *)((BYTE *)m + m->NextNameOffset);
-            }
-            while (match && f->FirstStreamOffset) {
-                if (s->AttributeTypeCode == 0x80 /* data */ && s->ExtentInformationOffset) {
-                    RETRIEVAL_POINTERS_BUFFER *p = &((STREAM_EXTENT_ENTRY *)((BYTE *)s + s->ExtentInformationOffset))->ExtentInformation.RetrievalPointers;
-                    LONGLONG v = p->StartingVcn.QuadPart;
-                    DWORD i;
-                    for (i = 0; i < p->ExtentCount; v = p->Extents[i++].NextVcn.QuadPart) {
-                        xram_run *u = &c->r.run[c->r.runs];
-                        if (p->Extents[i].Lcn.QuadPart < 0) continue;
-                        if (c->r.runs == XRAM_MAX_RUNS) return 1;   /* the rest is just not released */
-                        u->file_page = v;
-                        u->disk_page = c->first_page + p->Extents[i].Lcn.QuadPart;
-                        u->count = p->Extents[i].NextVcn.QuadPart - v;
-                        c->r.runs++;
-                    }
-                }
-                if (!s->NextStreamOffset) break;
-                s = (STREAM_LAYOUT_ENTRY *)((BYTE *)s + s->NextStreamOffset);
-            }
-            if (match) return c->r.runs != 0;
-            if (!f->NextFileOffset) break;
-        }
-    }
-    return 0;
-}
-
 static int reclaim_send(reclaimer *c, unsigned op)
 {
     DWORD n;
@@ -367,7 +110,8 @@ static int reclaim_run(reclaimer *c, unsigned op)
     c->r.runs = 0;
     if (!reclaim_send(c, XRAM_RECLAIM_BEGIN)) return 0;
     if (c->r.result != XRAM_RECLAIM_OK) return 1;
-    return find_runs(c) && reclaim_send(c, op);
+    c->r.runs = pagefile_runs(c->volume, c->first_page, c->buf, c->r.run, XRAM_MAX_RUNS);
+    return c->r.runs && reclaim_send(c, op);
 }
 
 static const wchar_t *reclaim_text(unsigned r)
@@ -375,13 +119,6 @@ static const wchar_t *reclaim_text(unsigned r)
     static const wchar_t *const t[] = { L"ok", L"this build of Windows is not supported", L"pagefile not found",
                                         L"unexpected structures", L"the map disagrees with Windows' count" };
     return r < ARRAYSIZE(t) ? t[r] : L"unknown";
-}
-
-static void stamp(void)
-{
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    say(L"--- %04d-%02d-%02d %02d:%02d:%02d, %llu s after boot", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, GetTickCount64() / 1000);
 }
 
 /* Any sign that the map is not what we think it is ends this for good. */
@@ -416,6 +153,18 @@ static DWORD WINAPI reclaim_thread(void *stop)
     return 0;
 }
 
+/* The event with which the driver reports that memory is full. */
+static HANDLE full_event(void)
+{
+    typedef NTSTATUS(NTAPI *open_event_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
+    open_event_t open = (open_event_t)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenEvent");
+    UNICODE_STRING us = { sizeof XRAM_FULL_EVENT - 2, sizeof XRAM_FULL_EVENT, (PWSTR)XRAM_FULL_EVENT };
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h = NULL;
+    InitializeObjectAttributes(&oa, &us, 0, NULL, NULL);
+    return open && open(&h, SYNCHRONIZE | EVENT_MODIFY_STATE, &oa) >= 0 ? h : NULL;
+}
+
 static int reclaim_command(unsigned op)
 {
     static reclaimer c;
@@ -434,191 +183,6 @@ static int reclaim_command(unsigned op)
     for (i = 0; i < c.r.runs && i < 8; i++) say(L"  file page %llu at disk page %llu, %llu pages", c.r.run[i].file_page, c.r.run[i].disk_page, c.r.run[i].count);
     reclaim_close(&c);
     return c.r.result != XRAM_RECLAIM_OK;
-}
-
-/* ---- out of memory ------------------------------------------------------ */
-
-/* Windows stops with a blue screen when RAM and every pagefile are full. Before
- * that happens, close the program that uses the most memory. At that point even
- * listing or opening processes fails, so a second thread keeps handles to the
- * largest programs open, and closing one needs nothing but the handle. */
-
-typedef struct {                /* start of SYSTEM_PROCESS_INFORMATION, 64-bit */
-    ULONG next, threads;
-    BYTE reserved1[48];
-    UNICODE_STRING name;
-    LONG priority;
-    HANDLE pid, parent;
-    ULONG handles, session;
-    ULONG_PTR key;
-    SIZE_T peak_virtual, virtual_size;
-    ULONG faults;
-    SIZE_T peak_ws, ws, q1, q2, q3, q4, pagefile, peak_pagefile, private_bytes;
-} proc_info;
-C_ASSERT(FIELD_OFFSET(proc_info, name) == 56 && FIELD_OFFSET(proc_info, pid) == 80 && FIELD_OFFSET(proc_info, private_bytes) == 200);
-
-#define PROC_BUF (8u << 20)
-#define MIN_VICTIM (64u << 20)
-
-typedef NTSTATUS(NTAPI *query_system_t)(ULONG, PVOID, ULONG, PULONG);
-typedef NTSTATUS(NTAPI *query_process_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-typedef NTSTATUS(NTAPI *open_event_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
-static query_system_t p_query_system;
-static query_process_t p_query_process;
-static BYTE *g_procs;
-static HANDLE g_stop, g_full;
-
-/* Part of Windows, or needed to use it; closing them gains little or does harm. */
-static int spared(const UNICODE_STRING *n)
-{
-    static const wchar_t *const names[] = {
-        L"svchost.exe", L"csrss.exe", L"smss.exe", L"wininit.exe", L"winlogon.exe", L"services.exe", L"lsass.exe",
-        L"lsaiso.exe", L"dwm.exe", L"explorer.exe", L"fontdrvhost.exe", L"sihost.exe", L"MsMpEng.exe", L"LogonUI.exe",
-        L"Registry", L"Memory Compression", L"Secure System", L"System", L"vmmem", L"vmms.exe" };
-    size_t i, len = n->Length / 2;
-    if (!n->Buffer || !len) return 1;
-    for (i = 0; i < ARRAYSIZE(names); i++)
-        if (wcslen(names[i]) == len && !_wcsnicmp(names[i], n->Buffer, len)) return 1;
-    return 0;
-}
-
-#define TARGETS 4
-
-typedef struct {
-    HANDLE h;
-    SIZE_T bytes;
-    DWORD session;
-    wchar_t name[64];
-} target_t;
-
-static target_t g_targets[TARGETS];     /* largest first */
-static SRWLOCK g_targets_lock = SRWLOCK_INIT;
-
-/* Fill t with the largest programs that may be closed. */
-static void list_targets(target_t *t)
-{
-    SIZE_T below = (SIZE_T)-1;
-    ULONG n;
-    int count = 0;
-    memset(t, 0, TARGETS * sizeof *t);
-    if (p_query_system(5 /* SystemProcessInformation */, g_procs, PROC_BUF, &n) < 0) return;
-    while (count < TARGETS) {
-        proc_info *p = (proc_info *)g_procs, *best = NULL;
-        ULONG critical = 1;
-        HANDLE h;
-        for (;; p = (proc_info *)((BYTE *)p + p->next)) {
-            if ((ULONG_PTR)p->pid > 4 && (DWORD)(ULONG_PTR)p->pid != GetCurrentProcessId() && p->private_bytes >= MIN_VICTIM &&
-                p->private_bytes < below && (!best || p->private_bytes > best->private_bytes) && !spared(&p->name))
-                best = p;
-            if (!p->next) break;
-        }
-        if (!best) return;
-        below = best->private_bytes;
-        h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, (DWORD)(ULONG_PTR)best->pid);
-        if (!h) continue;
-        if (p_query_process(h, 29 /* ProcessBreakOnTermination */, &critical, sizeof critical, NULL) < 0 || critical) { CloseHandle(h); continue; }
-        t[count].h = h;
-        t[count].bytes = best->private_bytes;
-        t[count].session = best->session;
-        _snwprintf(t[count].name, 63, L"%.*s", best->name.Length / 2, best->name.Buffer);
-        count++;
-    }
-}
-
-static DWORD WINAPI watch_targets(void *arg)
-{
-    (void)arg;
-    do {
-        target_t fresh[TARGETS], old[TARGETS];
-        MEMORYSTATUSEX m = { sizeof m };
-        int i;
-        GlobalMemoryStatusEx(&m);
-        if (m.ullAvailPhys > m.ullTotalPhys / 3) continue;
-        list_targets(fresh);
-        if (!fresh[0].h) continue;      /* keep what we have */
-        AcquireSRWLockExclusive(&g_targets_lock);
-        memcpy(old, g_targets, sizeof old);
-        memcpy(g_targets, fresh, sizeof fresh);
-        ReleaseSRWLockExclusive(&g_targets_lock);
-        for (i = 0; i < TARGETS; i++) if (old[i].h) CloseHandle(old[i].h);
-    } while (WaitForSingleObject(g_stop, 500) == WAIT_TIMEOUT);
-    return 0;
-}
-
-/* Close the largest program that is still running; the caller owns v->h. */
-static int close_largest(target_t *v, DWORD *error)
-{
-    int i, found = 0;
-    AcquireSRWLockExclusive(&g_targets_lock);
-    for (i = 0; i < TARGETS && !found; i++) {
-        target_t *t = &g_targets[i];
-        if (!t->h || WaitForSingleObject(t->h, 0) == WAIT_OBJECT_0) continue;
-        if (TerminateProcess(t->h, ERROR_NOT_ENOUGH_MEMORY)) {
-            *v = *t;
-            memset(t, 0, sizeof *t);
-            found = 1;
-        } else {
-            *error = GetLastError();
-        }
-    }
-    ReleaseSRWLockExclusive(&g_targets_lock);
-    return found;
-}
-
-static int guard_init(void)
-{
-    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-    open_event_t open = (open_event_t)(void *)GetProcAddress(nt, "NtOpenEvent");
-    UNICODE_STRING us = { sizeof XRAM_FULL_EVENT - 2, sizeof XRAM_FULL_EVENT, (PWSTR)XRAM_FULL_EVENT };
-    OBJECT_ATTRIBUTES oa;
-    ULONG n;
-    p_query_system = (query_system_t)(void *)GetProcAddress(nt, "NtQuerySystemInformation");
-    p_query_process = (query_process_t)(void *)GetProcAddress(nt, "NtQueryInformationProcess");
-    InitializeObjectAttributes(&oa, &us, 0, NULL, NULL);
-    if (!open || !p_query_system || !p_query_process || open(&g_full, SYNCHRONIZE | EVENT_MODIFY_STATE, &oa) < 0) return 0;
-    if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), 24 << 20, 64 << 20, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) return 0;
-    g_procs = (BYTE *)VirtualAlloc(NULL, PROC_BUF, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!g_procs || !VirtualLock(g_procs, PROC_BUF)) return 0;
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    if (p_query_system(5, g_procs, PROC_BUF, &n) < 0) return 0;
-    return CreateThread(NULL, 0, watch_targets, NULL, 0, NULL) != NULL;
-}
-
-
-static void guard_run(void)
-{
-    HANDLE w[2];
-    w[0] = g_stop;
-    w[1] = g_full;
-    while (WaitForMultipleObjects(2, w, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-        wchar_t text[256];
-        static wchar_t title[] = L"xram";
-        target_t v;
-        DWORD r, error = 0;
-        ULONGLONG start = GetTickCount64(), gone;
-        /* No logging until memory is free again: writing a file needs some. */
-        while (!close_largest(&v, &error) && GetTickCount64() - start < 20000)
-            if (WaitForSingleObject(g_stop, 100) == WAIT_OBJECT_0) return;
-        if (GetTickCount64() - start >= 20000) {
-            ResetEvent(g_full);
-            stamp();
-            say(L"Memory is full, and no program could be closed (error %lu).", error);
-            continue;
-        }
-        WaitForSingleObject(v.h, 15000);    /* its memory is free once it is gone */
-        gone = GetTickCount64() - start;
-        CloseHandle(v.h);
-        /* Give waiting writes time to finish before looking again. */
-        if (WaitForSingleObject(g_stop, 1000) == WAIT_OBJECT_0) break;
-        ResetEvent(g_full);
-        stamp();
-        say(L"Memory was full: closed %s, which used %llu MB (took %llu ms).", v.name, (unsigned long long)(v.bytes >> 20), gone);
-        _snwprintf(text, 255, L"Memory was full. To keep Windows running, xram closed %s, which used %llu MB.", v.name, (unsigned long long)(v.bytes >> 20));
-        text[255] = 0;
-        if (!v.session) v.session = WTSGetActiveConsoleSessionId();
-        WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, v.session, title, sizeof title - 2, text, (DWORD)wcslen(text) * 2, MB_OK | MB_ICONWARNING, 0, &r, FALSE);
-    }
 }
 
 /* ---- service ------------------------------------------------------------ */
@@ -656,7 +220,7 @@ static void WINAPI svc_main(DWORD argc, wchar_t **argv)
     g_log = _wfopen(p, L"a");
     stamp();
     rc = swap_on();
-    if (!rc && !guard_init()) { fail(L"start the out-of-memory guard"); rc = 1; }
+    if (!rc && !guard_init(g_stop, full_event(), 24 << 20)) { fail(L"start the out-of-memory guard"); rc = 1; }
     if (!rc) {
         say(L"Out-of-memory guard is on.");
         CreateThread(NULL, 0, reclaim_thread, g_stop, 0, NULL);
