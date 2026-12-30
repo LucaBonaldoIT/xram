@@ -9,7 +9,7 @@ Needs 64-bit Windows 11 and a network adapter (connected or not).
 Install      Open Terminal as administrator in this folder:
                  .\xramd.exe install --experimental
              Then restart Windows.
-Update       The same as installing. The size goes back to 100% of RAM.
+Update       The same as installing. The size you have set is kept.
 Check        As administrator, a live view (q quits):
                  & "C:\Program Files\xram\xramd.exe" status
 Settings     As administrator:
