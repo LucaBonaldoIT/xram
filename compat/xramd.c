@@ -1341,6 +1341,7 @@ static DWORD WINAPI reclaimer(void *arg)
     uint64_t start;
     DWORD wait = 2000;
     int disk = find_disk(), fails = 0, gone = 0;
+    ULONGLONG rest = 0, pause = 0;
     ULONGLONG begun = GetTickCount64();
     DWORD often = setting(L"TestDumpMs"), anyway = setting(L"TestDumpAnyway");  /* for tests only */
     (void)arg;
@@ -1373,7 +1374,15 @@ static DWORD WINAPI reclaimer(void *arg)
         GlobalMemoryStatusEx(&m);
         back = (kept - used) * ((s.mem_bytes - s.reserve_bytes) / kept);    /* roughly what would be freed */
         if (!g_set[S_RELEASE] || back < m.ullTotalPhys / (4 << g_set[S_RELEASE]) || m.ullAvailPhys < dump_needs(m.ullTotalPhys)) continue;
-        if (release_freed(v, start, buf, file, 1)) { fails = 0; wait = 5000; }
+        if (GetTickCount64() < rest) continue;
+        if (release_freed(v, start, buf, file, 1)) {
+            /* "back" can be far too high, for example while Windows writes a
+             * lot. A snapshot costs a second or so: rest if it brought little. */
+            fails = 0;
+            wait = 5000;
+            pause = g_shared->dropped * XR_PAGE < m.ullTotalPhys / 16 ? min(max(pause * 2, 30000), 10 * 60000) : 0;
+            rest = GetTickCount64() + pause;
+        }
         else if (++fails == 5) gone = 1;
         else wait = 15000;
     }
