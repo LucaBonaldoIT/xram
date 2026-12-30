@@ -34,7 +34,8 @@ uncompressed. The gain depends on how well your data compresses. If it compresse
 - [x] Swap returns by itself after a reboot
 - [x] When memory is completely full, close the largest program instead of crashing
 - [x] Give memory back when programs close (on supported Windows builds)
-- [ ] Uninstall, sleep and hibernation: not tested yet
+- [x] A version without a driver of its own, which works with Secure Boot on
+- [ ] Sleep and hibernation: not tested yet
 - [ ] Testing on physical hardware
 
 First results, in a Windows 11 VM with 6 GB of RAM, a 6 GB xram disk, no other
@@ -59,20 +60,54 @@ short tests: nothing has run for days yet.
 - Pages that do not compress are stored as they are.
 - Compressed pages are packed into 64 KB blocks by size. Compaction merges sparse
   blocks to give memory back.
+- About 45 seconds after the start, xram makes a 16 KB zstd dictionary from the
+  memory of running programs. It stays in RAM and is never written to a disk of
+  its own. On pages of real programs it made compressing 28% faster and reading
+  back 31% faster.
 - zstd's working memory is allocated up front, and a reserve of free blocks is
   kept ready, because swapping has to work when no memory is left.
 - Every page is checked against a checksum when it is read. Damaged data gives an
   error, never a wrong page.
 
+## With Secure Boot on
+
+Windows with Secure Boot on refuses drivers that Microsoft has not signed. `xramd`
+therefore needs none: it is a normal service that offers the compressed disk to
+Windows' own iSCSI driver, over a connection inside the PC (127.0.0.1).
+
+```bat
+xramd install
+```
+
+Then restart Windows. `xramd status` shows its state, and `xramd uninstall` removes
+it after another restart. Use either this or the driver, not both.
+
+This version is more experimental than the driver:
+
+- Every page passes through Windows' network code, which costs CPU time.
+- Programs are closed a little before memory is completely full, because Windows'
+  iSCSI driver needs some memory to work.
+- The service cannot be stopped while Windows runs. If it were ended by force,
+  Windows would lose its pagefile and crash.
+- It changes two Windows settings, and restores them when uninstalled:
+  `IoTimeoutValue` of the iSCSI driver (6 s) and `DisablePagingExecutive` (on).
+- To find freed pages it briefly writes a partial memory dump to its
+  folder in Program Files, readable by administrators only, and deletes it after reading.
+- With device encryption on, Windows starts to encrypt the new disk. xramd turns
+  BitLocker off for that disk only, whose data never leaves RAM.
+
 ## Known limits
 
-- **Signing:** Windows only loads signed kernel drivers. Development builds will
-  need test signing, with Secure Boot turned off.
+- **Signing:** Windows only loads signed kernel drivers. Until xram has a
+  Microsoft-certified one, the driver needs test signing, with Secure Boot turned
+  off. The [version without a driver](#with-secure-boot-on) does not.
 - **Freed memory depends on the Windows build:** Windows does not report when a
   pagefile page is no longer needed. xram looks it up in Windows' own,
-  undocumented map, and only on builds whose layout is listed in
-  [`driver/reclaim.c`](driver/reclaim.c): currently just 10.0.26100.9457. On any
-  other build this stays off, and xram holds memory near its peak until a reboot.
+  undocumented map, and only when its layout is known. 10.0.26100.9457 is built
+  in. For other builds, `xramctl symbols` learns it from Microsoft's public
+  debugging symbols; this tells Microsoft the build of Windows, and so only
+  happens when you ask for it. Until then, xram holds memory near its peak until
+  a reboot. So far this has been tried on that one build only.
 - **Programs can be closed:** without another pagefile, there is nowhere for data
   to go once RAM is full. The xram service then closes the program that uses the
   most memory, without saving its work. This can take several seconds.

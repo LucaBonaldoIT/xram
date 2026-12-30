@@ -3,8 +3,10 @@
 /* xram driver: a StorPort virtual miniport exposing one 4 KiB-sector disk whose
  * contents live in the xram engine.
  *
- * Reads, writes and unmaps are queued to worker threads, because StorPort may
- * call us at DISPATCH_LEVEL. Nothing on that path allocates working memory or
+ * Writes, unmaps and large reads are queued to worker threads. Small reads are
+ * done at once, wherever StorPort calls us: a program is waiting for them, and
+ * switching to a worker and back takes longer than the work itself. StorPort may
+ * call us at DISPATCH_LEVEL. Nothing on these paths allocates working memory or
  * touches pageable code or data: it has to work while Windows is out of memory. */
 #include "../core/xr_core.h"
 #include <storport.h>
@@ -21,6 +23,8 @@
 #define FULL_MS 1000            /* no gain for this long means memory is full */
 #define STASH_BLOCKS (64u * 16)  /* 64 MB, given back to Windows when memory is full */
 #define STASH_STEP (4u * 16)    /* 4 MB at a time */
+#define DIRECT_PAGES 16u        /* largest read done in the caller */
+#define DIRECT_STACK 7168u      /* bytes of stack that must be left for it */
 #define PENDING 0xFF            /* not an SRB status: the write was set aside */
 
 typedef struct {
@@ -55,6 +59,7 @@ struct adapter {
     volatile LONG stop;
     ULONG nworkers;
     worker_t workers[MAX_WORKERS];
+    xr_worker *direct[MAX_WORKERS];     /* one per processor, used at DISPATCH_LEVEL only */
     PETHREAD maint_thread;
     ULONG *map;                 /* copy of Windows' pagefile maps, for reclaim */
     KMUTEX map_lock;
@@ -289,6 +294,35 @@ static UCHAR do_rw(adapter *a, xr_worker *w, PSCSI_REQUEST_BLOCK srb, uint64_t l
     return SRB_STATUS_SUCCESS;
 }
 
+/* A small read, done by whoever asked for it. Returns PENDING if it has to go
+ * to a worker after all; nothing is lost then, as reading can be repeated. */
+static UCHAR direct_read(adapter *a, PSCSI_REQUEST_BLOCK srb, uint64_t lba, uint32_t count)
+{
+    UCHAR *va = NULL;
+    uint32_t i, first = MAXULONG, last = 0;
+    if (!count || count > DIRECT_PAGES || lba > a->pages || count > a->pages - lba || (uint64_t)count * XR_PAGE > srb->DataTransferLength) return PENDING;
+    if (IoGetRemainingStackSize() < DIRECT_STACK) return PENDING;
+    if (StorPortGetSystemAddress(a, srb, (PVOID *)&va) != STOR_STATUS_SUCCESS || !va) return PENDING;
+    for (i = 0; i < count; i++) {
+        KIRQL q;
+        ULONG cpu;
+        int r;
+        KeRaiseIrql(DISPATCH_LEVEL, &q);        /* stay on this processor, for one page at a time */
+        cpu = KeGetCurrentProcessorNumberEx(NULL);
+        if (cpu >= MAX_WORKERS || !a->direct[cpu]) { KeLowerIrql(q); return PENDING; }
+        r = xr_load_page(a->store, a->direct[cpu], lba + i, va + (size_t)i * XR_PAGE);
+        KeLowerIrql(q);
+        if (r == XR_DROPPED) {
+            RtlZeroMemory(va + (size_t)i * XR_PAGE, XR_PAGE);
+            if (first == MAXULONG) first = i;
+            last = i;
+        } else if (r != XR_OK) return sense(srb, 3, 0x11, 0);
+    }
+    if (first != MAXULONG && !released_read(a, lba, count, first, last)) return sense(srb, 3, 0x11, 0);
+    srb->DataTransferLength = count * XR_PAGE;
+    return SRB_STATUS_SUCCESS;
+}
+
 static UCHAR do_unmap(adapter *a, PSCSI_REQUEST_BLOCK srb)
 {
     UCHAR *p = (UCHAR *)srb->DataBuffer;
@@ -455,6 +489,7 @@ static void adapter_stop(adapter *a)
             ObDereferenceObject(a->workers[i].thread);
         }
         xr_worker_destroy(a->workers[i].w);
+        xr_worker_destroy(a->direct[i]);
     }
     if (a->maint_thread) {
         KeWaitForSingleObject(a->maint_thread, Executive, KernelMode, FALSE, NULL);
@@ -543,6 +578,7 @@ static ULONG find_adapter(PVOID ext, PVOID hw, PVOID bus, PVOID lower, PCHAR arg
         if (w->w) w->thread = start_thread(worker_main, w);
         if (!w->thread) { adapter_stop(a); return SP_RETURN_ERROR; }
     }
+    for (i = 0; i < a->nworkers; i++) if ((a->direct[i] = xr_worker_create((int)g_cfg.level)) == NULL) { adapter_stop(a); return SP_RETURN_ERROR; }
     a->maint_thread = start_thread(maint_main, a);
     if (!a->maint_thread) { adapter_stop(a); return SP_RETURN_ERROR; }
     return SP_RETURN_FOUND;
@@ -591,6 +627,10 @@ static BOOLEAN hw_start_io(PVOID ext, PSCSI_REQUEST_BLOCK srb)
         x->srb = srb;
         x->done = 0;
         x->deadline = 0;
+        st = PENDING;
+        if (srb->Cdb[0] == SCSIOP_READ) st = direct_read(a, srb, be32(srb->Cdb + 2), (uint32_t)srb->Cdb[7] << 8 | srb->Cdb[8]);
+        else if (srb->Cdb[0] == SCSIOP_READ16) st = direct_read(a, srb, be64(srb->Cdb + 2), be32(srb->Cdb + 10));
+        if (st != PENDING) break;
         KeAcquireSpinLock(&a->qlock, &q);
         InsertTailList(&a->queue, &x->link);
         KeReleaseSpinLock(&a->qlock, q);

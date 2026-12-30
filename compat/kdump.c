@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Luca Bonaldo */
 #include "kdump.h"
+#include <sddl.h>
 #include "../tools/symbols.h"
 #include <psapi.h>
 #include <stdio.h>
@@ -135,11 +136,17 @@ int kd_read_maps(const wchar_t *file, const wchar_t *tail, kd_result *r)
     dump d = { 0 };
     dump_control c = { 1, 0x161 /* LIVE_SYSTEM_DUMP */ };
     LARGE_INTEGER fr, a, b;
+    SECURITY_ATTRIBUTES sa = { sizeof sa };
     ULONG n;
     LONG st;
     memset(r, 0, sizeof *r);
     r->error = "cannot create the dump file";
-    d.f = CreateFileW(file, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    /* It holds kernel memory, which only administrators may read. A file left
+     * over from before could have other permissions, so it must be a new one. */
+    DeleteFileW(file);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL)) return 0;
+    d.f = CreateFileW(file, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, &sa, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    LocalFree(sa.lpSecurityDescriptor);
     if (d.f == INVALID_HANDLE_VALUE || !control) return 0;
     c.file = d.f;
     c.flags = 8;

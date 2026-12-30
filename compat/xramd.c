@@ -147,6 +147,7 @@ typedef struct slot {
     uint32_t reply;                 /* bytes to send back */
     uint32_t done;                  /* pages already written */
     ULONGLONG since;                /* when memory first ran out */
+    ULONGLONG came;
     ULONGLONG checking;             /* since when released pages are being checked */
     uint8_t status, sense[18];
     uint8_t *data;
@@ -172,6 +173,8 @@ typedef struct {
     volatile ULONGLONG early_avail; /* free RAM when memory was found nearly full */
     volatile ULONGLONG least_commit;    /* least that Windows had left to promise */
     volatile LONG net_error, sessions, bad_request;
+    volatile LONG resets, closed;       /* reset requests; code line where the last connection ended */
+    volatile LONG slowest, slowest_idle;    /* ms: longest request, longest time without any while connected */
     volatile LONG op;
     uint32_t scan;
     uint64_t dropped;
@@ -274,6 +277,7 @@ static void finish(slot *c)
     uint32_t off = 0, sn = 0, moved = (c->bhs[1] & 0x40) ? c->reply : c->got;
     uint8_t residual = moved < c->edtl ? 2 : 0;
     if (c->since) { c->since = 0; InterlockedDecrement(&g_waiting); }
+    { LONG ms = (LONG)(GetTickCount64() - c->came); if (ms > g_shared->slowest) g_shared->slowest = ms; }
     EnterCriticalSection(&g_send);
     InterlockedDecrement(&g_inflight);
     if (c->session != g_generation) goto out;       /* that connection is gone */
@@ -630,6 +634,31 @@ static DWORD peer_process(SOCKET s, BYTE *buf)
 
 static int receiving(void) { int i, n = 0; for (i = 0; i < SLOTS; i++) n += g_by_itt[i] != NULL; return n; }
 
+/* Why the connection ended. Windows may crash next, as it can hardly connect
+ * again while memory is short, and the name of a thread is seen in its dump. */
+static void ended(int line)
+{
+    wchar_t t[160];
+    int e = WSAGetLastError();
+    g_shared->closed = line;
+    swprintf(t, 160, L"ended: line %d error %d inflight %ld resets %ld slowest %ld pause %ld retries %lld commit %llu", line, e, g_inflight, g_shared->resets,
+             g_shared->slowest, g_shared->slowest_idle, g_shared->net_retries, g_shared->least_commit >> 20);
+    SetThreadDescription(GetCurrentThread(), t);
+}
+#define ENDED do { ended(__LINE__); return; } while (0)
+/* Answers a small read at once: a program is waiting for it, and waking a
+ * worker takes longer than the work itself. */
+#define DIRECT_PAGES 16
+static xr_worker *g_direct;
+static int direct_read(slot *c)
+{
+    const uint8_t *b = c->bhs + 32;
+    uint32_t n = b[0] == 0x28 ? b[7] << 8 | b[8] : b[0] == 0x88 ? be32(b + 10) : 0;
+    if (!n || n > DIRECT_PAGES || !execute(c, g_direct)) return 0;
+    finish(c);
+    return 1;
+}
+
 static void serve(SOCKET s)
 {
     static uint8_t text[8192];
@@ -641,18 +670,21 @@ static void serve(SOCKET s)
     /* Nobody else may keep the only connection busy. */
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit);
     mode = login(s);
-    if (!mode || (mode == 1 && peer_process(s, table) != 4)) return;
+    if (!mode || (mode == 1 && peer_process(s, table) != 4)) ENDED;
     if (mode == 1) { limit = 0; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit); InterlockedIncrement(&g_shared->sessions); }
     for (;;) {
         uint8_t q[48], h[48] = { 0 };
         uint32_t n;
         slot *c;
-        if (!recv_all(s, q, 48) || q[4]) return;
+        ULONGLONG t = GetTickCount64();
+        if (!recv_all(s, q, 48) || q[4]) ENDED;
+        t = GetTickCount64() - t;
+        if (mode == 1 && (LONG)t > g_shared->slowest_idle) g_shared->slowest_idle = (LONG)t;
         n = q[5] << 16 | q[6] << 8 | q[7];
-        if (n > SEG) return;
+        if (n > SEG) ENDED;
         switch (q[0] & 0x3F) {
         case 0x01:                          /* SCSI command */
-            if (mode != 1) return;
+            if (mode != 1) ENDED;
             EnterCriticalSection(&g_q);
             while (!g_free) SleepConditionVariableCS(&g_free_cv, &g_q, INFINITE);
             c = g_free;
@@ -664,6 +696,7 @@ static void serve(SOCKET s)
             c->edtl = be32(q + 20);
             c->got = c->asked = c->r2t_sn = c->reply = c->done = 0;
             c->since = c->checking = 0;
+            c->came = GetTickCount64();
             c->status = 0;
             c->session = g_generation;
             for (i = 0; by_itt[i]; i++) {}
@@ -672,23 +705,23 @@ static void serve(SOCKET s)
             if (!(q[0] & 0x40)) g_exp_cmd++;
             InterlockedIncrement(&g_inflight);
             LeaveCriticalSection(&g_send);
-            if (c->edtl > XFER || n > c->edtl) return;
-            if (n && !recv_all(s, c->data, (n + 3) & ~3u)) return;
+            if (c->edtl > XFER || n > c->edtl) ENDED;
+            if (n && !recv_all(s, c->data, (n + 3) & ~3u)) ENDED;
             c->got = n;
-            if (!(q[1] & 0x20) || c->got == c->edtl) { by_itt[i] = NULL; queue(c); break; }
-            if (q[1] & 0x80) { if (!solicit(c)) return; }    /* no unsolicited data follows */
+            if (!(q[1] & 0x20) || c->got == c->edtl) { by_itt[i] = NULL; if (!direct_read(c)) queue(c); break; }
+            if (q[1] & 0x80) { if (!solicit(c)) ENDED; }    /* no unsolicited data follows */
             break;
         case 0x05:                          /* data for a write */
             for (i = 0; i < SLOTS && !(by_itt[i] && by_itt[i]->itt == be32(q + 16)); i++) {}
-            if (i == SLOTS) return;
+            if (i == SLOTS) ENDED;
             c = by_itt[i];
-            if (be32(q + 40) != c->got || n > c->edtl - c->got || !recv_all(s, c->data + c->got, (n + 3) & ~3u)) return;
+            if (be32(q + 40) != c->got || n > c->edtl - c->got || !recv_all(s, c->data + c->got, (n + 3) & ~3u)) ENDED;
             c->got += n;
             if (c->got == c->edtl) { by_itt[i] = NULL; queue(c); }
-            else if ((q[1] & 0x80) && !solicit(c)) return;
+            else if ((q[1] & 0x80) && !solicit(c)) ENDED;
             break;
         case 0x00:                          /* ping */
-            if (n > sizeof text - 4 || (n && !recv_all(s, text, (n + 3) & ~3u))) return;
+            if (n > sizeof text - 4 || (n && !recv_all(s, text, (n + 3) & ~3u))) ENDED;
             EnterCriticalSection(&g_send);
             if (!(q[0] & 0x40)) g_exp_cmd++;
             if (be32(q + 16) != 0xFFFFFFFF) {
@@ -703,7 +736,7 @@ static void serve(SOCKET s)
         case 0x04: {                        /* text: list of targets */
             char out[256];
             int len;
-            if (n > sizeof text - 4 || (n && !recv_all(s, text, (n + 3) & ~3u))) return;
+            if (n > sizeof text - 4 || (n && !recv_all(s, text, (n + 3) & ~3u))) ENDED;
             len = add_key(out, 0, "TargetName", IQN);
             len = add_key(out, len, "TargetAddress", "127.0.0.1:3260,1");
             EnterCriticalSection(&g_send);
@@ -717,6 +750,7 @@ static void serve(SOCKET s)
             break;
         }
         case 0x02:                          /* abort or reset */
+            InterlockedIncrement(&g_shared->resets);
             if ((q[1] & 0x7F) != 1) { cancel_all(); }
             else for (i = 0; i < SLOTS; i++) if (by_itt[i] && by_itt[i]->itt == be32(q + 20)) { c = by_itt[i]; by_itt[i] = NULL; InterlockedDecrement(&g_inflight); slot_free_(c); }
             while (g_inflight > receiving()) Sleep(1);      /* nothing old may be written later */
@@ -729,11 +763,11 @@ static void serve(SOCKET s)
             put_sn(h, 1);
             send_pdu(h, NULL, 0);
             LeaveCriticalSection(&g_send);
-            if ((q[0] & 0x3F) == 6) return;
+            if ((q[0] & 0x3F) == 6) ENDED;
             break;
         default:
             g_shared->bad_request = q[0];
-            return;
+            ENDED;
         }
     }
 }
@@ -868,8 +902,11 @@ static DWORD WINAPI reclaimer(void *arg)
  * again when it times out: after a minute, unless told otherwise. Dropping the
  * connection instead is no way out, as connecting again needs paged-out data.
  * Takes effect when Windows starts. */
+#ifndef IO_TIMEOUT
+#define IO_TIMEOUT 6
+#endif
 static const struct { const wchar_t *key, *name; DWORD value; } g_options[] = {
-    { L"SYSTEM\\CurrentControlSet\\Services\\iScsiPrt\\Parameters", L"IoTimeoutValue", 6 },
+    { L"SYSTEM\\CurrentControlSet\\Services\\iScsiPrt\\Parameters", L"IoTimeoutValue", IO_TIMEOUT },
     /* Keeps the code of Windows' drivers, network included, in RAM. */
     { L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"DisablePagingExecutive", 1 },
 };
@@ -929,9 +966,9 @@ static int connect_disk(void)
 static void print_status(void)
 {
     xr_stats s = g_shared->stats;
-    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, early alarm at %llu MB, least commit left %llu MB",
+    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, resets %ld, ended at line %ld, slowest request %ld ms, longest pause %ld ms, early alarm at %llu MB, least commit left %llu MB",
         (s.pages_zstd + s.pages_raw + s.pages_fill) >> 8, (s.mem_bytes - s.reserve_bytes) >> 20, s.pages_raw >> 8, s.dropped >> 8, g_shared->gaps, g_shared->checked, s.err_nomem, s.err_corrupt, s.err_dropped,
-        g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
+        g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->resets, g_shared->closed, g_shared->slowest, g_shared->slowest_idle, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
 }
 
 static DWORD WINAPI reporter(void *arg)
@@ -1066,6 +1103,7 @@ static int engine(void)
         if (!t) die(L"start workers");
         SetThreadPriority(t, THREAD_PRIORITY_LOWEST);
     }
+    if ((g_direct = xr_worker_create(1)) == NULL) die(L"allocate memory");
     open_port();
     if (!CreateThread(NULL, 0, maintenance, NULL, 0, NULL) || !CreateThread(NULL, 0, listener, NULL, 0, NULL) || !CreateThread(NULL, 0, spares, NULL, 0, NULL) || !CreateThread(NULL, 0, keep_warm, NULL, 0, NULL)) die(L"start threads");
     VirtualLock(g_shared, sizeof *g_shared + (size_t)(g.pages / 8));
