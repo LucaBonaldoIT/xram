@@ -1187,10 +1187,13 @@ static DWORD setting(const wchar_t *name);
 /* A dump takes memory for all it holds. Windows' iSCSI driver loses its
  * connections when memory runs out, so there has to be enough for both. */
 static uint64_t g_dump_bytes;           /* size of the last one */
-static uint64_t dump_needs(uint64_t ram)
+static uint64_t dump_needs(uint64_t ram, int quiet)
 {
     uint64_t n = g_dump_bytes ? g_dump_bytes : ram / 12;
-    return n + max(n / 2, 512 << 20);
+    /* Less of a margin while nothing is swapped: after a large program has
+     * ended, most RAM can be taken by what it left here, and waiting for more
+     * free RAM would then be in vain. */
+    return n + (quiet ? 256 << 20 : max(n / 2, 512 << 20));
 }
 
 static int release_freed(HANDLE vol, uint64_t start, BYTE *buf, const wchar_t *file, int say_it)
@@ -1380,6 +1383,8 @@ static DWORD WINAPI reclaimer(void *arg)
     DWORD wait = 2000;
     int disk = find_disk(), fails = 0, gone = 0;
     ULONGLONG rest = 0, pause = 0;
+    int64_t moved = 0;
+    int quiet;
     ULONGLONG begun = GetTickCount64();
     DWORD often = setting(L"TestDumpMs"), anyway = setting(L"TestDumpAnyway");  /* for tests only */
     (void)arg;
@@ -1398,7 +1403,7 @@ static DWORD WINAPI reclaimer(void *arg)
         if (g_set[S_DICT]) learn(begun);
         if (often) {
             GlobalMemoryStatusEx(&m);
-            if (anyway || m.ullAvailPhys >= dump_needs(m.ullTotalPhys)) release_freed(v, start, buf, file, 1);
+            if (anyway || m.ullAvailPhys >= dump_needs(m.ullTotalPhys, 0)) release_freed(v, start, buf, file, 1);
             wait = often;
             continue;
         }
@@ -1407,11 +1412,13 @@ static DWORD WINAPI reclaimer(void *arg)
         wait = 2000;
         s = g_shared->stats;
         kept = s.pages_zstd + s.pages_raw;
+        quiet = s.stores + s.loads - moved < (16 << 20) / XR_PAGE;      /* since the last look, at least 2 s ago */
+        moved = s.stores + s.loads;
         if (s.err_dropped) { stamp(); say(L"error: Windows read %lld pages after they were released. Restart Windows. Freed pages are no longer released.", s.err_dropped); gone = 1; continue; }
         if (!kept || used >= kept) continue;
         GlobalMemoryStatusEx(&m);
         back = (kept - used) * ((s.mem_bytes - s.reserve_bytes) / kept);    /* roughly what would be freed */
-        if (!g_set[S_RELEASE] || back < m.ullTotalPhys / (4 << g_set[S_RELEASE]) || m.ullAvailPhys < dump_needs(m.ullTotalPhys)) continue;
+        if (!g_set[S_RELEASE] || back < m.ullTotalPhys / (4 << g_set[S_RELEASE]) || m.ullAvailPhys < dump_needs(m.ullTotalPhys, quiet)) continue;
         if (GetTickCount64() < rest) continue;
         if (release_freed(v, start, buf, file, 1)) {
             /* "back" can be far too high, for example while Windows writes a
@@ -2016,6 +2023,10 @@ static int install(DWORD percent, DWORD size_mb)
         MoveFileExW(exe, old, MOVEFILE_REPLACE_EXISTING);
         if (!CopyFileW(self, exe, FALSE)) return fail(L"copy xramd.exe");
     }
+    if (!percent && !size_mb) {         /* none given: an update keeps what was set */
+        size_mb = setting(L"SizeMB");
+        percent = setting(L"SizePercent") ? setting(L"SizePercent") : 100;
+    }
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"SizePercent", REG_DWORD, &percent, sizeof percent) ||
         RegSetKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"SizeMB", REG_DWORD, &size_mb, sizeof size_mb) || !set_windows_options()) return fail(L"save settings");
     swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" service", exe);
@@ -2249,7 +2260,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "status")) return status(0);
     if (argc == 3 && !strcmp(argv[1], "status") && !strcmp(argv[2], "--plain")) return status(1);
     if (argc == 2 && !strcmp(argv[1], "uninstall")) return uninstall();
-    if (argc == 2 && !strcmp(argv[1], "install")) return install(100, 0);
+    if (argc == 2 && !strcmp(argv[1], "install")) return install(0, 0);
     if (argc == 4 && !strcmp(argv[1], "install") && !strcmp(argv[2], "--size")) {
         char *end;
         unsigned long v = strtoul(argv[3], &end, 10);
