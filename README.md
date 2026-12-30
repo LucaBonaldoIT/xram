@@ -30,7 +30,7 @@ uncompressed. The gain depends on how well your data compresses. If it compresse
 
 - [x] Compression engine
 - [x] StorPort virtual disk driver
-- [x] Control tool: install, status
+- [x] Control tool: install, status, uninstall (also while swap is in use)
 - [x] Swap returns by itself after a reboot
 - [x] When memory is completely full, close the largest program instead of crashing
 - [x] Give memory back when programs close (on supported Windows builds)
@@ -49,9 +49,9 @@ pagefile and Windows' own memory compression turned off:
 | Data held by xram at that point | 6,125 MB in 2,382 MB of RAM (2.57:1) |
 | RAM held by xram 4 s after a 7,000 MB program closes | 268 to 286 MB (about 1,950 MB without releasing freed pages) |
 | 7,000 MB of random, incompressible data, 8 times in a row, with Driver Verifier's standard checks | The program was closed each time, after 0.8 to 4.6 s; Windows and a second program kept running |
+| Long mixed test, 100 minutes: 19 restarts, 57 program-switching loads, 38 times completely full memory, 19 data checks | No crash, no freeze, no wrong data |
 
-The data in these tests is synthetic, and the tests are short: nothing has run for
-days yet.
+These are test programs, not daily use, and nothing has run for days yet.
 
 ### Compared with Windows' own compression
 
@@ -61,15 +61,25 @@ all its memory again, after another one was used:
 
 | Programs | | xram | Windows' memory compression | Pagefile on disk only |
 |---|---|---|---|---|
-| 8 | mean / worst | 645 / 1,523 ms | **274** / 2,400 ms | 1,369 / 12,621 ms |
-| 10 | mean / worst | **920** / 1,521 ms | 1,025 / 7,633 ms | 1,957 / 8,895 ms |
-| 12 | mean / worst | 1,569 / 4,528 ms | **1,403** / 8,255 ms | 1,977 / 6,477 ms |
+| 8 | mean | 533 ms | **214 ms** | 865 ms |
+| | median | 499 to 547 ms | 78 to 112 ms | **66 to 68 ms** |
+| | worst | **1,593 ms** | 3,115 ms | 6,332 ms |
+| 10 | mean | **897 ms** | 1,025 ms | 3,141 ms |
+| | median | 863 to 1,000 ms | **556 to 569 ms** | 2,746 to 4,354 ms |
+| | worst | **1,467 ms** | 5,523 ms | 10,197 ms |
+| 12 | mean | 1,283 ms | 1,356 ms | 2,082 ms |
+| | median | 873 to 1,084 ms | **578 to 899 ms** | 2,451 to 2,702 ms |
+| | worst | **3,712 ms** | 6,297 ms | 5,506 ms |
 
-So xram is not faster in general. Windows' own compression has the better average
-at light load, as it uses a lighter algorithm and needs no disk in between. xram's
-longest waits are shorter, because nothing ever goes to a disk. It also used more
-CPU time than Windows at the two higher loads (55 to 65% against 37 to 38%). These
-are single runs of one minute each, on a VM's virtual disk.
+Three runs of each, 30 seconds per load, taking turns. The mean is the average of the
+three runs, the median is given as their range, and the worst is the longest single wait.
+
+So xram is not faster in general. A typical switch is quicker with Windows' own
+compression, which uses a lighter algorithm and needs no disk in between; at 8
+programs it is clearly ahead. xram's longest waits are shorter, because nothing ever
+goes to a disk, and that brings its mean level with Windows' or slightly below at 10
+and 12 programs. xram also uses more CPU time there (59 to 70% against 34 to 47%).
+A VM's virtual disk is not a real SSD, so results on a PC will differ.
 
 ## How the engine works
 
@@ -152,7 +162,9 @@ out\rel\core_test.exe
 
 The driver also needs the Windows Driver Kit. `build-driver.cmd` and
 `build-tools.cmd` build it and the control tool, and `tests\sign-driver.ps1` makes
-a test-signed package. `build-compat.cmd` builds `xramd`, which needs no driver kit.
+a test-signed package. In a virtual machine with test signing on, `xramctl install`
+sets it up, `xramctl status` shows its state, and `xramctl uninstall` removes it; if
+swap is in use, the removal finishes at the next start of Windows. `build-compat.cmd` builds `xramd`, which needs no driver kit.
 
 Smart App Control blocks locally built programs. If it is on, run the tests in a
 virtual machine; `tests\vm\create-vm.ps1` creates one with Hyper-V.

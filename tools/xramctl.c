@@ -15,7 +15,11 @@
 #define HWID L"Root\\xram"
 #define DRV_PARAMS L"SYSTEM\\CurrentControlSet\\Services\\xram\\Parameters"
 
+#define SETTINGS L"SOFTWARE\\xram"
+
 static HANDLE g_stop;
+static int uninstall_pending(void);
+static int uninstall_finish(void);
 
 /* The adapter the disk belongs to; it takes our own requests. */
 static HANDLE open_adapter(int disk)
@@ -244,6 +248,13 @@ static void WINAPI svc_main(DWORD argc, wchar_t **argv)
     swprintf(p, MAX_PATH + 16, L"%sxram.log", dir);
     g_log = _wfopen(p, L"a");
     stamp();
+    if (uninstall_pending()) {
+        svc_state(SERVICE_RUNNING, 0);
+        rc = uninstall_finish();
+        if (g_log) fclose(g_log);
+        svc_state(SERVICE_STOPPED, rc);
+        return;
+    }
     rc = swap_on();
     if (!rc && !guard_init(g_stop, full_event(), 24 << 20)) { fail(L"start the out-of-memory guard"); rc = 1; }
     if (!rc) {
@@ -317,6 +328,7 @@ static int install(DWORD percent, DWORD size_mb)
             !SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &dd))
             return fail(L"create device");
     }
+    RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"Uninstall");
     if (!set_param(L"SizePercent", percent) || !set_param(L"SizeMB", size_mb)) return fail(L"save settings (run as administrator)");
     if (!UpdateDriverForPlugAndPlayDevicesW(NULL, HWID, inf, INSTALLFLAG_FORCE, &reboot)) {
         fail(L"install driver");
@@ -358,24 +370,120 @@ static int install(DWORD percent, DWORD size_mb)
 }
 
 
-static int uninstall(void)
+/* Windows does not let go of a disk with a pagefile in use. Then xram, with its
+ * guard, keeps running, and the service removes everything at the next start,
+ * instead of turning swap on. */
+
+static int uninstall_pending(void)
+{
+    DWORD v = 0, n = sizeof v;
+    return !RegGetValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"Uninstall", RRF_RT_REG_DWORD, NULL, &v, &n) && v;
+}
+
+/* 1: gone, or never there. 0: only after a restart. -1: failed. */
+static int remove_device(void)
 {
     SP_DEVINFO_DATA dd;
     HDEVINFO set = find_device(&dd);
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc;
     SP_DEVINSTALL_PARAMS_W ip = { sizeof ip };
-    if (!scm) return fail(L"service manager");
-    stop_service(scm);
-    svc = OpenServiceW(scm, SVC_NAME, DELETE);
-    if (svc) { if (!DeleteService(svc)) return fail(L"remove service (run as administrator)"); CloseServiceHandle(svc); }
-    CloseServiceHandle(scm);
-    if (set == INVALID_HANDLE_VALUE) { say(L"The xram device is not installed."); return 0; }
-    if (!SetupDiCallClassInstaller(DIF_REMOVE, set, &dd)) return fail(L"remove device");
-    if (SetupDiGetDeviceInstallParamsW(set, &dd, &ip) && (ip.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART)))
-        say(L"Swap is in use. Restart Windows to finish removing xram.");
-    else
-        say(L"Removed.");
+    int r = 1;
+    if (set == INVALID_HANDLE_VALUE) return 1;
+    if (!SetupDiCallClassInstaller(DIF_REMOVE, set, &dd)) r = GetLastError() == ERROR_NOT_DISABLEABLE ? 0 : -1;
+    else if (SetupDiGetDeviceInstallParamsW(set, &dd, &ip) && (ip.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART))) r = 0;
+    if (r < 0) fail(L"remove device (run as administrator)");
     SetupDiDestroyDeviceInfoList(set);
+    return r;
+}
+
+/* Every update leaves a copy of the driver in Windows' driver store. */
+static void remove_packages(void)
+{
+    wchar_t dir[MAX_PATH], p[MAX_PATH + 32];
+    WIN32_FIND_DATAW f;
+    HANDLE h;
+    GetWindowsDirectoryW(dir, MAX_PATH);
+    swprintf(p, MAX_PATH + 32, L"%s\\INF\\oem*.inf", dir);
+    h = FindFirstFileW(p, &f);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        wchar_t who[64] = L"", cat[64] = L"";
+        INFCONTEXT c;
+        HINF inf;
+        swprintf(p, MAX_PATH + 32, L"%s\\INF\\%s", dir, f.cFileName);
+        inf = SetupOpenInfFileW(p, NULL, INF_STYLE_WIN4, NULL);
+        if (inf == INVALID_HANDLE_VALUE) continue;
+        if (SetupFindFirstLineW(inf, L"Version", L"Provider", &c)) SetupGetStringFieldW(&c, 1, who, 64, NULL);
+        if (SetupFindFirstLineW(inf, L"Version", L"CatalogFile", &c)) SetupGetStringFieldW(&c, 1, cat, 64, NULL);
+        SetupCloseInfFile(inf);
+        if (!wcscmp(who, L"xram project") && !_wcsicmp(cat, L"xram.cat") && !SetupUninstallOEMInfW(f.cFileName, 0, NULL)) fail(f.cFileName);
+    } while (FindNextFileW(h, &f));
+    FindClose(h);
+}
+
+static void delete_service(SC_HANDLE scm, const wchar_t *name)
+{
+    SC_HANDLE s = OpenServiceW(scm, name, DELETE);
+    if (!s) return;
+    if (!DeleteService(s) && GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE) fail(name);
+    CloseServiceHandle(s);
+}
+
+/* Once the device is gone. */
+static int remove_rest(void)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    wchar_t dir[MAX_PATH], sys[MAX_PATH], cmd[5 * MAX_PATH];
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD values = 1, keys = 1;
+    HKEY k;
+    if (!scm) return fail(L"service manager");
+    remove_packages();
+    delete_service(scm, L"xram");
+    delete_service(scm, SVC_NAME);
+    CloseServiceHandle(scm);
+    RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"Layout");
+    RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"Uninstall");
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, SETTINGS, 0, KEY_QUERY_VALUE, &k)) {
+        RegQueryInfoKeyW(k, NULL, NULL, NULL, &keys, NULL, NULL, &values, NULL, NULL, NULL, NULL);
+        RegCloseKey(k);
+        if (!keys && !values) RegDeleteKeyW(HKEY_LOCAL_MACHINE, SETTINGS);
+    }
+    say(L"Removed.");
+    /* A program cannot delete its own file, so this is left to a command that
+     * waits for it to end. The folder stays if there is anything else in it. */
+    ExpandEnvironmentStringsW(L"%ProgramFiles%\\xram", dir, MAX_PATH);
+    GetSystemDirectoryW(sys, MAX_PATH);
+    swprintf(cmd, 5 * MAX_PATH, L"\"%s\\cmd.exe\" /d /c \"\"%s\\ping.exe\" -n 6 127.0.0.1 >nul & del /q \"%s\\xramctl.exe\" \"%s\\xram.log\" & rmdir \"%s\"\"",
+             sys, sys, dir, dir, dir);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, sys, &si, &pi)) return fail(L"delete the program files");
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+static int uninstall_finish(void)
+{
+    int r = remove_device();
+    if (!r) say(L"error: the device is still in use; trying again at the next start");
+    return r > 0 ? remove_rest() : 1;
+}
+
+static int uninstall(void)
+{
+    static const DWORD yes = 1;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    LSTATUS e;
+    int r;
+    if (!scm) return fail(L"service manager (run as administrator)");
+    r = remove_device();
+    if (r > 0) { stop_service(scm); CloseServiceHandle(scm); return remove_rest(); }
+    CloseServiceHandle(scm);
+    if (r < 0) return 1;
+    e = RegSetKeyValueW(HKEY_LOCAL_MACHINE, SETTINGS, L"Uninstall", REG_DWORD, &yes, sizeof yes);
+    if (e) { SetLastError((DWORD)e); return fail(L"save settings"); }
+    if (!service_enabled(SVC_NAME)) { say(L"Swap is in use, and the xram service is missing. Restart Windows and run this again."); return 1; }
+    say(L"Swap is in use, so xram keeps running for now. Restart Windows to finish removing it.");
     return 0;
 }
 
