@@ -114,7 +114,21 @@ int main(int argc, char **argv)
     p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
     LookupPrivilegeValueA(NULL, "SeDebugPrivilege", &p.Privileges[0].Luid);
     AdjustTokenPrivileges(t, FALSE, &p, 0, NULL, NULL);
-    s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (argc > 1 && !most) {        /* a file made by "xramtest sample", so that builds can be compared */
+        FILE *f = fopen(argv[1], "rb");
+        BYTE *b = g_page;
+        if (!f) return 1;
+        while (g_n < MAX_PAGES && fread(b, PAGE, 1, f) == 1) {
+            g_seen++;
+            if (is_fill(b)) { g_fill++; continue; }
+            if (g_n % GROUP == 0) g_proc[g_n / GROUP] = (DWORD)(g_seen / 120);
+            g_n++;
+            b += PAGE;
+        }
+        fclose(f);
+        g_n -= g_n % GROUP;
+        s = INVALID_HANDLE_VALUE;
+    } else s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (Process32First(s, &e)) do if (e.th32ProcessID != GetCurrentProcessId()) sample(e.th32ProcessID, most); while (Process32Next(s, &e));
     /* Train on one half of the processes, measure on the other. */
     half = g_n / 2 / GROUP * GROUP;
