@@ -4,6 +4,7 @@
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
 zram for Windows: swap to zstd-compressed RAM instead of a disk.
+Or, as the [website](https://lucabonaldoit.github.io/xram/) puts it: download more RAM.
 
 > **Early development, for test machines only.** xram works in a Windows 11
 > virtual machine, but it has not been tested on a physical PC, and it relies on

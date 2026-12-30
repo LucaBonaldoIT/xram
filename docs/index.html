@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download more RAM – xram for Windows</title>
+<meta name="description" content="It was a joke. Now it is a compression algorithm. xram keeps unused memory compressed in RAM, so more fits in the sticks you already have.">
+<meta property="og:title" content="Download more RAM">
+<meta property="og:description" content="It was a joke. Now it is a compression algorithm.">
+<meta name="theme-color" content="#f3f5f3">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect y='7' width='32' height='18' rx='2' fill='%230f5a41'/><path d='M4 11h6v7H4zM13 11h6v7h-6zM22 11h6v7h-6z' fill='%23111'/><path d='M3 22h26v3H3z' fill='%23e3b34c'/></svg>">
+<style>
+:root{--bg:#f3f5f3;--panel:#fff;--ink:#15191b;--dim:#566065;--line:#d3d9d5;--green:#0b6b47;--mint:#cfe5da;--amber:#fff3d6;--amberline:#d8a43c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:1.0625rem/1.6 "Segoe UI",system-ui,sans-serif}
+main,footer,nav{max-width:66rem;margin:auto;padding:0 1.5rem}
+h1,h2,.btn,output,.brand{font-family:Bahnschrift,"DIN Alternate","Roboto Condensed","Arial Narrow",sans-serif}
+nav{display:flex;justify-content:space-between;align-items:center;padding-top:1.1rem}
+.brand{font-size:1.35rem;font-weight:700}
+h1{font-size:clamp(2.7rem,8vw,5.2rem);line-height:.98;font-weight:700;letter-spacing:-.02em;margin:0 0 .8rem;text-wrap:balance}
+h2{font-size:1.75rem;line-height:1.2;font-weight:600;margin:0 0 1rem;text-wrap:balance}
+p{max-width:40rem;margin:0 0 1rem}
+a{color:var(--green)}
+a:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--green);outline-offset:3px}
+section{padding:3.25rem 0;border-top:1px solid var(--line)}
+.hero{padding:2.2rem 0 3rem;border:0}
+.lead{font-size:1.25rem;line-height:1.5;color:var(--dim)}
+.stick{display:block;width:100%;height:auto;margin:1.6rem 0 2rem;filter:drop-shadow(0 14px 14px rgb(16 32 25/.28))}
+.order{display:grid;grid-template-columns:1fr 1fr;gap:3rem;align-items:start}
+label{font-weight:600}
+.pick{display:flex;justify-content:space-between;align-items:baseline}
+.pick>:last-child{white-space:nowrap;margin-left:1rem}
+input[type=range]{width:100%;accent-color:var(--green);height:2rem;margin:0 0 .9rem}
+output{font-size:1.9rem;font-weight:600;font-variant-numeric:tabular-nums}
+.bar{display:flex;height:2.6rem;border-radius:4px;overflow:hidden;margin:.5rem 0 .5rem;font-size:.95rem}
+.bar span{display:flex;align-items:center;padding:0 .8rem;white-space:nowrap}
+.bar span:first-child{flex:1;background:var(--green);color:#fff}
+.bar span:last-child{flex:2;background:var(--mint)}
+.small{color:var(--dim);font-size:.95rem}
+.btn{display:inline-block;background:var(--green);color:#fff;text-decoration:none;font-size:1.35rem;font-weight:600;padding:.75rem 1.6rem;border-radius:6px;white-space:nowrap}
+.btn:hover{background:#095739}
+.btn:active{transform:translateY(1px)}
+.warn{background:var(--amber);border:1px solid var(--amberline);border-radius:6px;padding:1rem 1.2rem;margin:0 0 1.3rem}
+.warn p{margin:0 0 .5rem}.warn p:last-child{margin:0}
+pre{background:#1b1f21;color:#eef2ef;border-radius:6px;padding:.9rem 1.1rem;overflow-x:auto;font:1rem/1.5 "Cascadia Mono",Consolas,monospace;margin:.5rem 0 1rem}
+ol{padding-left:1.3rem;max-width:42rem}
+li{margin-bottom:.8rem}
+table{border-collapse:collapse;width:100%;max-width:48rem}
+th,td{text-align:left;padding:.7rem 1.2rem .7rem 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{width:13rem;font-weight:600}
+details{border-bottom:1px solid var(--line);max-width:48rem}
+summary{cursor:pointer;font-weight:600;padding:.9rem 0}
+footer{padding-top:2rem;padding-bottom:3rem;border-top:1px solid var(--line);color:var(--dim)}
+@media(max-width:46rem){.order{grid-template-columns:1fr;gap:2rem}th{width:8rem}.stick{margin:1.2rem 0 1.5rem;filter:drop-shadow(0 6px 6px rgb(16 32 25/.28))}}
+</style>
+</head>
+<body>
+<nav><span class="brand">xram</span><a href="https://github.com/LucaBonaldoIT/xram">Source on GitHub</a></nav>
+<main>
+<section class="hero">
+  <h1>Download more RAM</h1>
+  <p class="lead">It was a joke. Now it is a compression algorithm. xram squeezes the memory your programs aren’t using, so more fits in the sticks you already have.</p>
+  <svg class="stick" viewBox="0 0 1200 300" role="img" aria-label="A memory module. Its label says 8 GB, crossed out, with a higher number written below.">
+<defs>
+<linearGradient id="pcb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1f4a3a"/><stop offset=".5" stop-color="#17392d"/><stop offset="1" stop-color="#102b22"/></linearGradient>
+<linearGradient id="pk" x1="0" y1="0" x2=".6" y2="1"><stop offset="0" stop-color="#3a3e42"/><stop offset=".25" stop-color="#25282b"/><stop offset="1" stop-color="#17191b"/></linearGradient>
+<linearGradient id="au" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b98a2f"/><stop offset=".3" stop-color="#f0d083"/><stop offset=".65" stop-color="#d9ab4b"/><stop offset="1" stop-color="#a87a25"/></linearGradient>
+<pattern id="tr" width="34" height="22" patternUnits="userSpaceOnUse"><path d="M0 5h12l6 6h16M0 17h20l5-5" fill="none" stroke="#2b5e4b" stroke-width="1.3"/><circle cx="25" cy="12" r="1.7" fill="#c39a4a" opacity=".55"/></pattern>
+<g id="cap"><rect width="11" height="6" rx="1" fill="#b9a68a"/><rect width="3" height="6" rx="1" fill="#d9dcdc"/><rect x="8" width="3" height="6" rx="1" fill="#d9dcdc"/></g>
+<g id="res"><rect width="11" height="6" rx="1" fill="#1b1d1f"/><rect width="2.5" height="6" fill="#d9dcdc"/><rect x="8.5" width="2.5" height="6" fill="#d9dcdc"/></g>
+<g id="dram"><rect x="2" y="4" width="104" height="134" rx="3" fill="#081610" opacity=".55"/><rect width="104" height="134" rx="3" fill="url(#pk)"/><path d="M3 1.2h98" stroke="#6b7177" stroke-width="1.2" opacity=".7"/><circle cx="12" cy="12" r="3.6" fill="#101213" stroke="#43484c" stroke-width=".8"/>
+<g fill="#8b9297" font-family="Bahnschrift,'DIN Alternate',Arial,sans-serif"><text x="14" y="66" font-size="19" font-weight="600" letter-spacing="1">xram</text><text x="14" y="84" font-size="9.5" letter-spacing=".6">4 KB PAGES</text><text x="14" y="97" font-size="9.5" letter-spacing=".6">ZSTD-1</text></g></g>
+</defs>
+<path d="M8 14a6 6 0 0 1 6-6h1172a6 6 0 0 1 6 6v82a9 9 0 0 0 0 18v64a7 7 0 0 0 0 14v94h-612v-26a6 6 0 0 0-12 0v26H8v-94a7 7 0 0 0 0-14v-64a9 9 0 0 0 0-18z" fill="url(#pcb)"/>
+<path d="M14 9h1172" stroke="#5d8f7b" stroke-width="1.4" opacity=".75"/>
+<path d="M22 20h1156v218H22z" fill="url(#tr)" opacity=".8"/>
+<use href="#dram" x="34" y="38"/><use href="#cap" x="38" y="186"/><use href="#cap" x="38" y="198"/><use href="#cap" x="55" y="186"/><use href="#res" x="72" y="186"/><use href="#cap" x="72" y="198"/><use href="#cap" x="89" y="186"/><use href="#cap" x="106" y="186"/><use href="#cap" x="106" y="198"/><use href="#res" x="123" y="186"/>
+<use href="#dram" x="152" y="38"/><use href="#cap" x="156" y="186"/><use href="#cap" x="156" y="198"/><use href="#cap" x="173" y="186"/><use href="#res" x="190" y="186"/><use href="#cap" x="190" y="198"/><use href="#cap" x="207" y="186"/><use href="#cap" x="224" y="186"/><use href="#cap" x="224" y="198"/><use href="#res" x="241" y="186"/>
+<use href="#dram" x="270" y="38"/><use href="#cap" x="274" y="186"/><use href="#cap" x="274" y="198"/><use href="#cap" x="291" y="186"/><use href="#res" x="308" y="186"/><use href="#cap" x="308" y="198"/><use href="#cap" x="325" y="186"/><use href="#cap" x="342" y="186"/><use href="#cap" x="342" y="198"/><use href="#res" x="359" y="186"/>
+<use href="#dram" x="388" y="38"/><use href="#cap" x="392" y="186"/><use href="#cap" x="392" y="198"/><use href="#cap" x="409" y="186"/><use href="#res" x="426" y="186"/><use href="#cap" x="426" y="198"/><use href="#cap" x="443" y="186"/><use href="#cap" x="460" y="186"/><use href="#cap" x="460" y="198"/><use href="#res" x="477" y="186"/>
+<use href="#dram" x="708" y="38"/><use href="#cap" x="712" y="186"/><use href="#cap" x="712" y="198"/><use href="#cap" x="729" y="186"/><use href="#res" x="746" y="186"/><use href="#cap" x="746" y="198"/><use href="#cap" x="763" y="186"/><use href="#cap" x="780" y="186"/><use href="#cap" x="780" y="198"/><use href="#res" x="797" y="186"/>
+<use href="#dram" x="826" y="38"/><use href="#cap" x="830" y="186"/><use href="#cap" x="830" y="198"/><use href="#cap" x="847" y="186"/><use href="#res" x="864" y="186"/><use href="#cap" x="864" y="198"/><use href="#cap" x="881" y="186"/><use href="#cap" x="898" y="186"/><use href="#cap" x="898" y="198"/><use href="#res" x="915" y="186"/>
+<use href="#dram" x="944" y="38"/><use href="#cap" x="948" y="186"/><use href="#cap" x="948" y="198"/><use href="#cap" x="965" y="186"/><use href="#res" x="982" y="186"/><use href="#cap" x="982" y="198"/><use href="#cap" x="999" y="186"/><use href="#cap" x="1016" y="186"/><use href="#cap" x="1016" y="198"/><use href="#res" x="1033" y="186"/>
+<use href="#dram" x="1062" y="38"/><use href="#cap" x="1066" y="186"/><use href="#cap" x="1066" y="198"/><use href="#cap" x="1083" y="186"/><use href="#res" x="1100" y="186"/><use href="#cap" x="1100" y="198"/><use href="#cap" x="1117" y="186"/><use href="#cap" x="1134" y="186"/><use href="#cap" x="1134" y="198"/><use href="#res" x="1151" y="186"/>
+<rect x="572" y="18" width="34" height="26" rx="2" fill="url(#pk)"/><rect x="522" y="19" width="24" height="24" rx="3" fill="#4a4d50"/><rect x="632" y="19" width="24" height="24" rx="3" fill="#4a4d50"/><use href="#cap" x="554" y="24"/><use href="#res" x="554" y="34"/><use href="#cap" x="612" y="24"/><use href="#res" x="612" y="34"/><g><rect x="511" y="56" width="180" height="128" rx="3" fill="#081610" opacity=".45"/><rect x="509" y="53" width="180" height="128" rx="3" fill="#f3f1ea"/>
+<g font-family="Bahnschrift,'DIN Alternate',Arial,sans-serif" fill="#1b1f21"><text x="521" y="73" font-size="11" letter-spacing=".8">MEMORY MODULE</text><text id="was" x="521" y="106" font-size="30" font-weight="600">8 GB</text><path id="strike" d="M517 97h72" stroke="#b3261e" stroke-width="3.4" stroke-linecap="round"/><text id="now" x="521" y="146" font-size="38" font-weight="700" fill="#0b6b47">13 GB</text><text x="521" y="169" font-size="11" letter-spacing=".3">after download (approx.)</text></g>
+<g fill="#1b1f21"><rect x="632" y="62" width="2" height="16"/><rect x="635.7" y="62" width="1" height="16"/><rect x="638.4" y="62" width="3" height="16"/><rect x="643.1" y="62" width="1" height="16"/><rect x="645.8" y="62" width="2" height="16"/><rect x="649.5" y="62" width="1" height="16"/><rect x="652.2" y="62" width="1" height="16"/><rect x="654.9" y="62" width="3" height="16"/><rect x="659.6" y="62" width="2" height="16"/><rect x="663.3" y="62" width="1" height="16"/><rect x="666" y="62" width="2" height="16"/><rect x="669.700000000001" y="62" width="1" height="16"/><rect x="672.400000000001" y="62" width="3" height="16"/><rect x="677.100000000001" y="62" width="1" height="16"/><rect x="679.800000000001" y="62" width="2" height="16"/></g></g>
+<g fill="url(#au)"><rect x="24.0" y="246" width="6.6" height="38" rx="1"/><rect x="33.6" y="246" width="6.6" height="38" rx="1"/><rect x="43.2" y="246" width="6.6" height="38" rx="1"/><rect x="52.8" y="246" width="6.6" height="38" rx="1"/><rect x="62.4" y="246" width="6.6" height="38" rx="1"/><rect x="72.0" y="246" width="6.6" height="38" rx="1"/><rect x="81.6" y="246" width="6.6" height="38" rx="1"/><rect x="91.2" y="246" width="6.6" height="38" rx="1"/><rect x="100.8" y="246" width="6.6" height="38" rx="1"/><rect x="110.4" y="246" width="6.6" height="38" rx="1"/><rect x="120.0" y="246" width="6.6" height="38" rx="1"/><rect x="129.6" y="246" width="6.6" height="38" rx="1"/><rect x="139.2" y="246" width="6.6" height="38" rx="1"/><rect x="148.8" y="246" width="6.6" height="38" rx="1"/><rect x="158.4" y="246" width="6.6" height="38" rx="1"/><rect x="168.0" y="246" width="6.6" height="38" rx="1"/><rect x="177.6" y="246" width="6.6" height="38" rx="1"/><rect x="187.2" y="246" width="6.6" height="38" rx="1"/><rect x="196.8" y="246" width="6.6" height="38" rx="1"/><rect x="206.4" y="246" width="6.6" height="38" rx="1"/><rect x="216.0" y="246" width="6.6" height="38" rx="1"/><rect x="225.6" y="246" width="6.6" height="38" rx="1"/><rect x="235.2" y="246" width="6.6" height="38" rx="1"/><rect x="244.8" y="246" width="6.6" height="38" rx="1"/><rect x="254.4" y="246" width="6.6" height="38" rx="1"/><rect x="264.0" y="246" width="6.6" height="38" rx="1"/><rect x="273.6" y="246" width="6.6" height="38" rx="1"/><rect x="283.2" y="246" width="6.6" height="38" rx="1"/><rect x="292.8" y="246" width="6.6" height="38" rx="1"/><rect x="302.4" y="246" width="6.6" height="38" rx="1"/><rect x="312.0" y="246" width="6.6" height="38" rx="1"/><rect x="321.6" y="246" width="6.6" height="38" rx="1"/><rect x="331.2" y="246" width="6.6" height="38" rx="1"/><rect x="340.8" y="246" width="6.6" height="38" rx="1"/><rect x="350.4" y="246" width="6.6" height="38" rx="1"/><rect x="360.0" y="246" width="6.6" height="38" rx="1"/><rect x="369.6" y="246" width="6.6" height="38" rx="1"/><rect x="379.2" y="246" width="6.6" height="38" rx="1"/><rect x="388.8" y="246" width="6.6" height="38" rx="1"/><rect x="398.4" y="246" width="6.6" height="38" rx="1"/><rect x="408.0" y="246" width="6.6" height="38" rx="1"/><rect x="417.6" y="246" width="6.6" height="38" rx="1"/><rect x="427.2" y="246" width="6.6" height="38" rx="1"/><rect x="436.8" y="246" width="6.6" height="38" rx="1"/><rect x="446.4" y="246" width="6.6" height="38" rx="1"/><rect x="456.0" y="246" width="6.6" height="38" rx="1"/><rect x="465.6" y="246" width="6.6" height="38" rx="1"/><rect x="475.2" y="246" width="6.6" height="38" rx="1"/><rect x="484.8" y="246" width="6.6" height="38" rx="1"/><rect x="494.4" y="246" width="6.6" height="38" rx="1"/><rect x="504.0" y="246" width="6.6" height="38" rx="1"/><rect x="513.6" y="246" width="6.6" height="38" rx="1"/><rect x="523.2" y="246" width="6.6" height="38" rx="1"/><rect x="532.8" y="246" width="6.6" height="38" rx="1"/><rect x="542.4" y="246" width="6.6" height="38" rx="1"/><rect x="552.0" y="246" width="6.6" height="38" rx="1"/><rect x="590.4" y="246" width="6.6" height="38" rx="1"/><rect x="600.0" y="246" width="6.6" height="38" rx="1"/><rect x="609.6" y="246" width="6.6" height="38" rx="1"/><rect x="619.2" y="246" width="6.6" height="38" rx="1"/><rect x="628.8" y="246" width="6.6" height="38" rx="1"/><rect x="638.4" y="246" width="6.6" height="38" rx="1"/><rect x="648.0" y="246" width="6.6" height="38" rx="1"/><rect x="657.6" y="246" width="6.6" height="38" rx="1"/><rect x="667.2" y="246" width="6.6" height="38" rx="1"/><rect x="676.8" y="246" width="6.6" height="38" rx="1"/><rect x="686.4" y="246" width="6.6" height="38" rx="1"/><rect x="696.0" y="246" width="6.6" height="38" rx="1"/><rect x="705.6" y="246" width="6.6" height="38" rx="1"/><rect x="715.2" y="246" width="6.6" height="38" rx="1"/><rect x="724.8" y="246" width="6.6" height="38" rx="1"/><rect x="734.4" y="246" width="6.6" height="38" rx="1"/><rect x="744.0" y="246" width="6.6" height="38" rx="1"/><rect x="753.6" y="246" width="6.6" height="38" rx="1"/><rect x="763.2" y="246" width="6.6" height="38" rx="1"/><rect x="772.8" y="246" width="6.6" height="38" rx="1"/><rect x="782.4" y="246" width="6.6" height="38" rx="1"/><rect x="792.0" y="246" width="6.6" height="38" rx="1"/><rect x="801.6" y="246" width="6.6" height="38" rx="1"/><rect x="811.2" y="246" width="6.6" height="38" rx="1"/><rect x="820.8" y="246" width="6.6" height="38" rx="1"/><rect x="830.4" y="246" width="6.6" height="38" rx="1"/><rect x="840.0" y="246" width="6.6" height="38" rx="1"/><rect x="849.6" y="246" width="6.6" height="38" rx="1"/><rect x="859.2" y="246" width="6.6" height="38" rx="1"/><rect x="868.8" y="246" width="6.6" height="38" rx="1"/><rect x="878.4" y="246" width="6.6" height="38" rx="1"/><rect x="888.0" y="246" width="6.6" height="38" rx="1"/><rect x="897.6" y="246" width="6.6" height="38" rx="1"/><rect x="907.2" y="246" width="6.6" height="38" rx="1"/><rect x="916.8" y="246" width="6.6" height="38" rx="1"/><rect x="926.4" y="246" width="6.6" height="38" rx="1"/><rect x="936.0" y="246" width="6.6" height="38" rx="1"/><rect x="945.6" y="246" width="6.6" height="38" rx="1"/><rect x="955.2" y="246" width="6.6" height="38" rx="1"/><rect x="964.8" y="246" width="6.6" height="38" rx="1"/><rect x="974.4" y="246" width="6.6" height="38" rx="1"/><rect x="984.0" y="246" width="6.6" height="38" rx="1"/><rect x="993.6" y="246" width="6.6" height="38" rx="1"/><rect x="1003.2" y="246" width="6.6" height="38" rx="1"/><rect x="1012.8" y="246" width="6.6" height="38" rx="1"/><rect x="1022.4" y="246" width="6.6" height="38" rx="1"/><rect x="1032.0" y="246" width="6.6" height="38" rx="1"/><rect x="1041.6" y="246" width="6.6" height="38" rx="1"/><rect x="1051.2" y="246" width="6.6" height="38" rx="1"/><rect x="1060.8" y="246" width="6.6" height="38" rx="1"/><rect x="1070.4" y="246" width="6.6" height="38" rx="1"/><rect x="1080.0" y="246" width="6.6" height="38" rx="1"/><rect x="1089.6" y="246" width="6.6" height="38" rx="1"/><rect x="1099.2" y="246" width="6.6" height="38" rx="1"/><rect x="1108.8" y="246" width="6.6" height="38" rx="1"/><rect x="1118.4" y="246" width="6.6" height="38" rx="1"/><rect x="1128.0" y="246" width="6.6" height="38" rx="1"/><rect x="1137.6" y="246" width="6.6" height="38" rx="1"/><rect x="1147.2" y="246" width="6.6" height="38" rx="1"/><rect x="1156.8" y="246" width="6.6" height="38" rx="1"/><rect x="1166.4" y="246" width="6.6" height="38" rx="1"/></g></svg>
+  <div class="order">
+    <div>
+      <div class="pick"><label for="ram">How much RAM did you pay for?</label><span id="paid">8 GB</span></div>
+      <input type="range" id="ram" min="0" max="5" value="2" step="1" aria-describedby="fine">
+      <div class="pick"><label for="fit">With xram, this much could fit</label><output id="fit" for="ram">13 GB</output></div>
+      <div class="bar"><span id="swap">8 GB in 2.7</span><span id="rest">5.3 GB as usual</span></div>
+      <p class="small" id="fine">Your RAM with swap completely full, if the data compresses 3 to 1. Photos, video and encrypted data hardly compress. No chips are shipped.</p>
+    </div>
+    <div>
+      <div class="warn">
+        <p><strong>This is an experiment, and it can crash Windows.</strong> It has done so in stress tests, and a crash loses unsaved work. It has never been tried on a physical PC.</p>
+        <p>Use a virtual machine or a spare PC, not one you need.</p>
+      </div>
+      <a class="btn" href="https://github.com/LucaBonaldoIT/xram/releases/download/v0.1.0-alpha.1/xramd-0.1.0-alpha.1-x64.zip">Download more RAM</a>
+      <p class="small" style="margin-top:.9rem">Version 0.1.0-alpha.1, a 323 KB download, for 64-bit Windows 11. Free and open source. <a href="https://github.com/LucaBonaldoIT/xram/releases/tag/v0.1.0-alpha.1">Checksum and release notes</a></p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>How can that possibly work?</h2>
+  <p>When memory runs short, Windows moves what you aren’t using to a file on your disk. xram gives it a disk that is made of RAM instead, and compresses everything on it with zstd. A page of 4 KB often shrinks to about 1 KB, and the rest is free again.</p>
+  <p>Linux has done this for years, under the name zram. This is that idea for Windows, with a compressed disk as large as your RAM.</p>
+  <p>Secure Boot stays on, because xram installs no driver: Windows reaches the disk through its own iSCSI driver, over a connection that never leaves your PC.</p>
+</section>
+
+<section>
+  <h2>The small print, in normal print</h2>
+  <div class="table"><table>
+    <tr><th scope="row">Enough RAM already?</th><td>Then you will notice nothing. This is for when memory runs out.</td></tr>
+    <tr><th scope="row">Compared with Windows</th><td>Windows compresses memory too, with a lighter algorithm, and is often quicker. xram compresses harder.</td></tr>
+    <tr><th scope="row">When memory is full</th><td>xram closes the program that uses the most, without saving its work, to keep Windows running. Sometimes it does so a little too early.</td></tr>
+    <tr><th scope="row">Not signed</th><td>Windows will warn you about the file. Smart App Control blocks it. Don’t turn that off for this.</td></tr>
+    <tr><th scope="row">What it changes</th><td>One service, one folder in Program Files, and two Windows settings that are put back when you remove it.</td></tr>
+  </table></div>
+</section>
+
+<section>
+  <h2>Installing your RAM</h2>
+  <p>No screwdriver needed. Extract the archive, then open Terminal as administrator in that folder.</p>
+  <ol>
+    <li>Install it, then restart Windows:<pre>.\xramd.exe install --experimental</pre></li>
+    <li>See what it is doing:<pre>&amp; "C:\Program Files\xram\xramd.exe" status</pre></li>
+    <li>Changed your mind? Remove it, restart Windows, and delete the folder <code>C:\Program Files\xram</code>:<pre>&amp; "C:\Program Files\xram\xramd.exe" uninstall</pre></li>
+  </ol>
+  <p>If Windows no longer starts properly, start it in Safe Mode. xram does not run there, so you can remove it.</p>
+</section>
+
+<section>
+  <h2>Reasonable questions</h2>
+  <details><summary>Is this one of those fake websites?</summary><p>Those did nothing at all. This one does something, which is also why it can crash. The <a href="https://github.com/LucaBonaldoIT/xram">source code</a> is public, and GitHub builds the download from it.</p></details>
+  <details><summary>Can I download it twice for twice the RAM?</summary><p>No. Compressed data hardly compresses again. I share your disappointment.</p></details>
+  <details><summary>Where does the extra RAM come from?</summary><p>From memory full of zeros, repeated text and half-empty structures, which most programs have in abundance.</p></details>
+  <details><summary>Does it send anything anywhere?</summary><p>No. The connection it uses runs from your PC to your PC. I put no tracking on this page either.</p></details>
+</section>
+</main>
+<footer>
+  <p>xram by Luca Bonaldo. Free software under the <a href="https://github.com/LucaBonaldoIT/xram/blob/main/LICENSE">GNU GPL v3</a>, without any warranty. <a href="https://github.com/LucaBonaldoIT/xram">Source code</a> and <a href="https://github.com/LucaBonaldoIT/xram/issues">problems</a> are on GitHub.</p>
+</footer>
+<script>
+const sizes=[4,6,8,16,32,64],ram=document.getElementById('ram'),set=(id,s)=>document.getElementById(id).textContent=s;
+// A full disk as large as the RAM takes a third of it at 3:1; the rest stays for data in use.
+function show(){
+  const g=sizes[ram.value],fit=Math.round(g*5/3)+' GB',n=x=>x<10?x.toFixed(1):Math.round(x);
+  set('paid',g+' GB');set('was',g+' GB');set('fit',fit);set('now',fit);
+  set('swap',g+' GB in '+n(g/3));set('rest',n(g*2/3)+' GB as usual');
+  document.getElementById('strike').setAttribute('d','M517 97h'+(g>9?90:72));
+  ram.setAttribute('aria-valuetext',g+' GB');
+}
+ram.addEventListener('input',show);show();
+</script>
+</body>
+</html>
