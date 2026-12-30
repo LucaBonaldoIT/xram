@@ -6,8 +6,8 @@
 zram for Windows: swap to zstd-compressed RAM instead of a disk.
 
 > **Early development, for test machines only.** xram works in a Windows 11
-> virtual machine, but it can crash Windows when RAM fills with data that does not
-> compress. It has not been tested on a physical PC. See [Status](#status).
+> virtual machine, but it has not been tested on a physical PC, and it relies on
+> Windows internals that differ between builds. See [Known limits](#known-limits).
 
 ## Goal
 
@@ -32,7 +32,8 @@ uncompressed. The gain depends on how well your data compresses. If it compresse
 - [x] StorPort virtual disk driver
 - [x] Control tool: install, status
 - [x] Swap returns by itself after a reboot
-- [ ] Survive running completely out of memory (currently a blue screen)
+- [x] When memory is completely full, close the largest program instead of crashing
+- [x] Give memory back when programs close (on supported Windows builds)
 - [ ] Uninstall, sleep and hibernation: not tested yet
 - [ ] Testing on physical hardware
 
@@ -44,10 +45,12 @@ pagefile and Windows' own memory compression turned off:
 | Commit limit | 12.2 GB, up from 6.1 GB |
 | Program filling and re-checking 7,000 MB for 50 s | 1.19 million page checks, no wrong data |
 | Data held by xram at that point | 6,125 MB in 2,382 MB of RAM (2.57:1) |
-| 6,500 MB with Driver Verifier's standard checks | Passed |
-| 7,000 MB of random, incompressible data | **Windows crashes** (`0x4D`, no pages available) |
+| RAM held by xram 4 s after a 7,000 MB program closes | 268 to 286 MB (about 1,950 MB without releasing freed pages) |
+| 7,000 MB of random, incompressible data, 5 times in a row | The program was closed each time, after 2.7 to 9.4 s; Windows and a second program kept running |
+| Both kinds of test with Driver Verifier's standard checks | Passed |
 
-The test data is synthetic, so real programs will compress differently.
+The test data is synthetic, so real programs will compress differently. These are
+short tests: nothing has run for days yet.
 
 ## How the engine works
 
@@ -65,11 +68,14 @@ The test data is synthetic, so real programs will compress differently.
 
 - **Signing:** Windows only loads signed kernel drivers. Development builds will
   need test signing, with Secure Boot turned off.
-- **Freed memory:** Windows is not known to report when a pagefile page is no
-  longer needed, so compressed memory may stay near its peak until a reboot.
-- **Incompressible data:** without another pagefile, there is nowhere for data to
-  go once RAM is full. Windows has no equivalent of Linux's OOM killer, and stops
-  with a blue screen.
+- **Freed memory depends on the Windows build:** Windows does not report when a
+  pagefile page is no longer needed. xram looks it up in Windows' own,
+  undocumented map, and only on builds whose layout is listed in
+  [`driver/reclaim.c`](driver/reclaim.c): currently just 10.0.26100.9457. On any
+  other build this stays off, and xram holds memory near its peak until a reboot.
+- **Programs can be closed:** without another pagefile, there is nowhere for data
+  to go once RAM is full. The xram service then closes the program that uses the
+  most memory, without saving its work. This can take several seconds.
 
 ## Build
 
