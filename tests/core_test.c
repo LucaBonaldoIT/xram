@@ -2,6 +2,7 @@
  * Copyright (C) 2026 Luca Bonaldo */
 /* Engine tests. Usage: core_test [seconds for the threaded test] [corpus files...] */
 #include "../core/xr_core.h"
+#include "../core/xr_ahead.h"
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -218,6 +219,71 @@ static void t_stack(void)
 #endif
 }
 
+/* Reading ahead: each page has one owner that writes and reads it, while others
+ * decompress it early all the time. A read must never give older contents. */
+#define APAGES (2 * XR_AHEAD_PAGES)
+#define OWNERS 4
+static xr_ahead *g_a;
+static volatile LONG64 g_early;
+
+static DWORD WINAPI owner(void *arg)
+{
+    uint64_t me = (uintptr_t)arg, s = me + 77, seed[APAGES] = { 0 }, n = 0, early = 0;
+    xr_worker *w = xr_worker_create(1);
+    uint8_t *a = _aligned_malloc(8192, 64), *b = a + 4096;
+    CHECK(w && a);
+    while (!g_stop) {
+        uint64_t r = rnd(&s), p = (r >> 8) % (APAGES / OWNERS) * OWNERS + me;
+        if (r % 64 == 0) { CHECK(xr_discard(g_z, p, 1) == XR_OK); xr_ahead_kill(g_a, p, 1); seed[p] = 0; }
+        else if (r % 4 == 0) { seed[p] = r | 1; gen(a, seed[p]); CHECK(xr_store_page(g_z, w, p, a) == XR_OK); xr_ahead_kill(g_a, p, 1); }
+        else {
+            if (xr_ahead_take(g_a, p, b)) early++; else CHECK(xr_load_page(g_z, w, p, b) == XR_OK);
+            if (seed[p]) gen(a, seed[p]); else memset(a, 0, 4096);
+            CHECK(!memcmp(a, b, 4096));
+        }
+        n++;
+    }
+    InterlockedAdd64(&g_ops, n); InterlockedAdd64(&g_early, early);
+    xr_worker_destroy(w); _aligned_free(a);
+    return 0;
+}
+static DWORD WINAPI filler(void *arg)
+{
+    uint64_t s = (uintptr_t)arg + 999;
+    xr_worker *w = xr_worker_create(1);
+    CHECK(w);
+    while (!g_stop) xr_ahead_fill(g_a, w, rnd(&s) % (APAGES + 8));
+    xr_worker_destroy(w);
+    return 0;
+}
+static void t_ahead(int seconds)
+{
+    HANDLE h[OWNERS + 3]; int i; uint64_t from, p; uint32_t n; xr_worker *w = xr_worker_create(1);
+    g_stop = 0; g_ops = 0; g_early = 0;
+    CHECK(w && xr_create(&g_z, APAGES, 0, 1 << 20) == XR_OK && (g_a = xr_ahead_create(g_z)) != NULL);
+    for (i = 0; i < OWNERS + 3; i++) h[i] = CreateThread(0, 0, i < OWNERS ? owner : filler, (void *)(uintptr_t)i, 0, 0);
+    Sleep(seconds * 1000); g_stop = 1;
+    WaitForMultipleObjects(OWNERS + 3, h, TRUE, INFINITE);
+    CHECK(xr_test_check(g_z) && g_early);
+    printf("reading ahead: %lld ops, %lld reads were ready early, none were old\n", g_ops, g_early);
+    xr_ahead_destroy(g_a);
+    /* What starts it: only reads in order. And it stops when that does not pay off. */
+    g_a = xr_ahead_create(g_z); CHECK(g_a);
+    CHECK(!xr_ahead_note(g_a, 100, 12, &from) && !xr_ahead_note(g_a, 112, 12, &from));
+    n = xr_ahead_note(g_a, 124, 12, &from); CHECK(n == XR_AHEAD_WINDOW && from == 136);
+    CHECK(!xr_ahead_note(g_a, 136, 12, &from));
+    n = xr_ahead_note(g_a, 148, 12, &from); CHECK(n == 24 && from == 200);
+    CHECK(!xr_ahead_note(g_a, 1000, 12, &from) && !xr_ahead_note(g_a, 500, 12, &from));
+    for (p = n = 0; p < 1000000 && n < 100; p += 12) {
+        uint32_t k = xr_ahead_note(g_a, 5000 + p, 12, &from), j;
+        for (j = 0; j < k; j++) xr_ahead_fill(g_a, w, (from + j) % APAGES);
+        n = k ? 0 : n + 1;
+    }
+    CHECK(n == 100);
+
+    xr_ahead_destroy(g_a); xr_destroy(g_z); xr_worker_destroy(w);
+}
+
 static void bench(const char *path)
 {
     FILE *f = fopen(path, "rb"); long n; uint8_t *d, *o; uint64_t p, pages; xr_store *z; int lvl;
@@ -325,6 +391,9 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 3 && !strcmp(argv[1], "drop")) { t_drop(); t_drop_threads(atoi(argv[2])); CHECK(g_live == 0); printf("ALL PASSED\n"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "dict")) { t_dict(); printf("ALL PASSED\n"); return 0; }
+    if (argc == 3 && !strcmp(argv[1], "ahead")) { t_ahead(atoi(argv[2])); printf("ALL PASSED\n"); return 0; }
+    if (argc >= 3 && !strcmp(argv[1], "bench")) { for (i = 2; i < argc; i++) bench(argv[i]); return 0; }
+    t_ahead(argc > 1 ? atoi(argv[1]) : 5);
     t_basic(); t_dict(); t_nomem(); t_corrupt(); t_stack(); t_drop(); t_threads(argc > 1 ? atoi(argv[1]) : 5); t_drop_threads(argc > 1 ? atoi(argv[1]) : 5);
     for (i = 2; i < argc; i++) bench(argv[i]);
     CHECK(g_live == 0);
