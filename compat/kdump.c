@@ -109,8 +109,7 @@ static const char *read_maps(const dump *d, const wchar_t *tail, kd_result *r)
         wchar_t name[512];
         if (!get(d, part + l->files + i * 8, &p, 8) || !get(d, p + l->flags, &flags, 2) || !get(d, p + l->name, &len, 2) || !get(d, p + l->name + 8, &s, 8)) return "unexpected structures (file)";
         if ((flags & l->special) || len / 2 < t || len >= sizeof name) continue;
-        if (n == 1) f = p;              /* its name may be paged out */
-        else if (get(d, s, name, len) && !_wcsnicmp(name + len / 2 - t, tail, t)) f = p;
+        if (get(d, s, name, len) && !_wcsnicmp(name + len / 2 - t, tail, t)) f = p;
     }
     if (!f) return "pagefile not found";
     if (!get(d, f + l->size, &r->size, 4) || !get(d, f + l->free, &free_count, 4) || !get(d, f + l->bitmaps, &b, 8) || !r->size) return "unexpected structures (sizes)";

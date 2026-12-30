@@ -1013,6 +1013,15 @@ static DWORD WINAPI connection(void *arg)
 typedef struct { ULONG next, total, in_use, peak; UNICODE_STRING name; } pagefile_info;
 typedef NTSTATUS(NTAPI *query_system_t)(ULONG, PVOID, ULONG, PULONG);
 
+/* Windows usually has a pagefile on C: as well, also named pagefile.sys. Ours is
+ * told apart by its volume: "Volume{...}\pagefile.sys". */
+static wchar_t g_pagefile[MAX_PATH + 16];
+static int is_ours(const wchar_t *name, size_t n)
+{
+    size_t t = wcslen(g_pagefile);
+    return t && n >= t && !_wcsnicmp(name + n - t, g_pagefile, t);
+}
+
 static uint64_t pagefile_in_use(void)
 {
     static BYTE b[4096];
@@ -1020,9 +1029,13 @@ static uint64_t pagefile_in_use(void)
     pagefile_info *p = (pagefile_info *)b;
     ULONG n;
     uint64_t sum = 0;
+    int found = 0;
     if (!q || q(18 /* SystemPageFileInformation */, b, sizeof b, &n) < 0 || !n) return UINT64_MAX;
-    for (;; p = (pagefile_info *)((BYTE *)p + p->next)) { sum += p->in_use; if (!p->next) break; }
-    return sum;
+    for (;; p = (pagefile_info *)((BYTE *)p + p->next)) {
+        if (p->name.Buffer && is_ours(p->name.Buffer, p->name.Length / 2)) { sum += p->in_use; found = 1; }
+        if (!p->next) break;
+    }
+    return found ? sum : UINT64_MAX;
 }
 
 static uint64_t volume_start(HANDLE v)
@@ -1047,7 +1060,7 @@ static int release_freed(HANDLE vol, uint64_t start, BYTE *buf, const wchar_t *f
     uint64_t k;
     if (!ask_engine(OP_BEGIN)) return 0;        /* before anything is looked at */
     runs = pagefile_runs(vol, start, buf, run, XRAM_MAX_RUNS);
-    if (!runs || !kd_read_maps(file, L"\\pagefile.sys", &r)) {
+    if (!runs || !kd_read_maps(file, g_pagefile, &r)) {
         if (say_it) { stamp(); say(L"Freed pages were not released: %hs.", runs ? r.error : "pagefile not found on the volume"); }
         return 0;
     }
@@ -1071,7 +1084,7 @@ static void answer_check(HANDLE vol, uint64_t start, BYTE *buf, const wchar_t *f
     uint64_t k;
     int used = 0;
     if (g_shared->check != CHECK_ASKED) return;
-    if (!runs || !kd_read_maps(file, L"\\pagefile.sys", &r)) { SetEvent(g_check); Sleep(200); return; }  /* again, until the engine gives up */
+    if (!runs || !kd_read_maps(file, g_pagefile, &r)) { SetEvent(g_check); Sleep(200); return; }  /* again, until the engine gives up */
     for (i = 0; i < runs; i++)
         for (k = 0; k < XFER / XR_PAGE; k++) {
             uint64_t d = g_shared->check_lba + k, p = run[i].file_page + (d - run[i].disk_page);
@@ -1095,6 +1108,7 @@ static DWORD WINAPI reclaimer(void *arg)
     ULONGLONG begun = GetTickCount64();
     (void)arg;
     if (disk < 0 || !find_volume(disk, vol, MAX_PATH)) return 1;
+    swprintf(g_pagefile, ARRAYSIZE(g_pagefile), L"%s\\pagefile.sys", vol + 4);   /* without \\?\ */
     v = CreateFileW(vol, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     start = volume_start(v);
     GetModuleFileNameW(NULL, file, MAX_PATH);
@@ -1506,6 +1520,34 @@ static HANDLE handle_arg(const char *a) { return (HANDLE)(ULONG_PTR)strtoull(a, 
 
 /* Returns only on failure: Windows cannot let go of a pagefile, so once it is
  * on, this runs until Windows shuts down. */
+/* Ends our session, so that Windows can start a new one. Only without swap. */
+static void disconnect_disk(void)
+{
+    static BYTE buf[1 << 16];
+    ISCSI_SESSION_INFOW *s = (ISCSI_SESSION_INFOW *)buf;
+    ULONG n = sizeof buf, count = 0, i;
+    if (GetIScsiSessionListW(&n, &count, s)) return;
+    for (i = 0; i < count; i++) if (s[i].TargetName && !_wcsicmp(s[i].TargetName, L"" IQN_W)) LogoutIScsiTarget(&s[i].SessionId);
+}
+
+/* Now and then Windows opens the first connection, and then no other for as long
+ * as the session lasts. Swap on a single connection ends in a crash as soon as
+ * that is lost, so it is not turned on before all are there. */
+static int all_connections(void)
+{
+    int try, i;
+    for (try = 0; try < 6; try++) {
+        if (try) {
+            say(L"Only %ld of %d connections (0x%08lX). Connecting again.", g_shared->alive, USE_CONNS, g_shared->add_error);
+            disconnect_disk();
+            Sleep(2000);
+            if (connect_disk()) return 0;
+        }
+        for (i = 0; i < 100; i++, Sleep(100)) if (g_shared->alive >= USE_CONNS) return 1;
+    }
+    return 0;
+}
+
 static int manager(uint64_t mb, int swap, void (*started)(void))
 {
     g.pages = mb << 8;
@@ -1520,6 +1562,7 @@ static int manager(uint64_t mb, int swap, void (*started)(void))
     say(L"Connected: %llu MB of compressed memory.", mb);
     if (!swap) { WaitForSingleObject(g_stop, INFINITE); return 0; }
     if (!guard_init(g_stop, g_full, 64 << 20)) return fail(L"start the out-of-memory guard");
+    if (!all_connections()) { say(L"error: Windows did not open all connections, so swap stays off. Restart Windows to try again."); return 1; }
     if (swap_on()) return 1;
     lock_everything();
     if (!CreateThread(NULL, 0, reclaimer, NULL, 0, NULL)) return fail(L"start threads");

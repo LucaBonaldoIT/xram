@@ -18,6 +18,6 @@ typedef struct {
     const char *error;                  /* NULL if the map can be trusted */
 } kd_result;
 
-/* tail: the end of the pagefile's name, as "\\pagefile.sys". */
+/* tail: the end of the pagefile's name, with its volume: others have the same name. */
 int kd_read_maps(const wchar_t *file, const wchar_t *tail, kd_result *r);
 #endif
