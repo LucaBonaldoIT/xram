@@ -30,6 +30,8 @@ while ((Get-Date) -lt $end) {
         if (-not $ok) { "round $round FAIL in '$t' at $(Get-Date -Format HH:mm:ss): boot changed: $($now -ne $new[0]); $("$o".Substring(0, [Math]::Min(700, "$o".Length)))"; return }
         $done[($t -split ' ')[0]]++
     }
+    # without the driver: how often Windows lost connections to the disk
+    Invoke-InVm { if ((Get-Service xramd -ErrorAction SilentlyContinue).Status -eq 'Running') { "  $((& 'C:\Program Files\xram\xramd.exe' status) -replace '.*(errors:.*?); .*?(resets.*?), added.*?(slowest.*)', '$1; $2; $3'); lost: $(@(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'iScsiPrt'; Id = 20; StartTime = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } -ErrorAction SilentlyContinue).Count)" } } $null 60
     "$(Get-Date -Format HH:mm) round ${round}: all passed (so far: $(($done.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', '))"
 }
 "SOAK PASSED: $round rounds in $Minutes minutes"

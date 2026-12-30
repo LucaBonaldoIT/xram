@@ -15,7 +15,9 @@
  * those can wait for a paged-out page while holding a lock that the engine
  * needs. The manager does everything else.
  *
- * iSCSI: RFC 7143, one session with one connection, error recovery level 0. */
+ * iSCSI: RFC 7143, one session with several connections. When Windows runs out
+ * of memory it can drop a connection, and what it needs to connect again may be
+ * paged out, on this very disk. The other connections then still serve it. */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <mswsock.h>
@@ -34,7 +36,7 @@
 #define IQN "iqn.2026-01.io.github.lucabonaldoit:xram"
 #define IQN_W L"iqn.2026-01.io.github.lucabonaldoit:xram"
 #define PORT 3260
-#define SLOTS 64u
+#define SLOTS 32u                   /* more than WINDOW, for what a lost connection leaves */
 #define WINDOW 16u                  /* requests Windows may have open; each needs network buffers */
 #define XFER (1u << 20)             /* largest request */
 #define SEG (256u << 10)            /* largest data segment, and burst */
@@ -71,7 +73,7 @@ void xr_big_free(void *p, size_t n) { (void)n; VirtualFree(p, 0, MEM_RELEASE); }
 /* Windows promises programs no more memory than RAM and pagefile together, and
  * memory held here counts as well. If it takes the last of that, Windows' own
  * network code gets none, and then loses requests. */
-#define LEAVE_COMMIT (512u << 20)
+#define LEAVE_COMMIT (256u << 20)
 #define LEAVE_COMMIT_CLOSING (96u << 20)    /* while a program is being closed: that takes some writes */
 static volatile LONG g_closing;
 static int commit_left(void)
@@ -138,10 +140,14 @@ static void lock_everything(void)
 
 /* ---- commands ------------------------------------------------------------ */
 
+struct conn;
+typedef struct spare { SOCKET s; OVERLAPPED ov; char addr[64]; volatile LONG used; } spare;     /* used: 1 to be closed, 2 closed, 3 serving */
 typedef struct slot {
     struct slot *next;
+    struct conn *conn;              /* on which it came, and is answered */
     uint8_t bhs[48];
-    LONG session;                   /* that it belongs to */
+    LONG session;                   /* generation of the connection that it belongs to */
+    volatile LONG active;
     uint32_t itt, edtl, got;        /* data expected, data received */
     uint32_t r2t_sn, asked;         /* asked: end of what was solicited */
     uint32_t reply;                 /* bytes to send back */
@@ -156,13 +162,39 @@ typedef struct slot {
 static struct { uint64_t pages; xr_store *store; } g;
 static slot g_slots[SLOTS];
 static slot *g_free, *g_head, *g_tail;
-static CRITICAL_SECTION g_q, g_send;
+static CRITICAL_SECTION g_q, g_session, g_table;
 static CONDITION_VARIABLE g_cv, g_free_cv;
 static HANDLE g_maint, g_full, g_low, g_stop;
-static SOCKET g_s = INVALID_SOCKET;
-static uint32_t g_stat_sn, g_exp_cmd;
-static volatile LONG g_inflight, g_generation, g_waiting;
-static uint32_t g_peer_seg = 8192;
+static volatile LONG g_inflight, g_waiting, g_draining;
+
+/* Command numbers count through the whole session, and can arrive out of order
+ * as they come on different connections. seen: bit i for g_exp_cmd + i. The
+ * commands themselves need no order: Windows never has two for the same page. */
+static volatile uint32_t g_exp_cmd;
+static uint64_t g_seen;
+static uint16_t g_tsih;
+
+#define CONNS 8                     /* at most; more than are used, for those that end */
+#define USE_CONNS 4
+typedef struct conn {
+    SOCKET s;
+    CRITICAL_SECTION send;
+    uint32_t stat_sn, own_exp, peer_seg;
+    volatile LONG generation, inflight, purge;
+    volatile LONG mode;             /* 0 not logged in, 1 disk, 2 discovery */
+    volatile LONG busy;
+    uint16_t cid;
+    slot *by_itt[SLOTS];            /* commands still receiving data */
+    xr_worker *direct;
+    HANDLE wake;
+    struct spare *from;
+    char in[16384];
+    uint8_t text[8192];
+} conn;
+static conn g_conn[CONNS];
+/* At level 2, Windows replaces a lost connection. Below that it ends the whole
+ * session, and all of its connections. */
+#define RECOVERY 2
 
 /* Memory shared by the two processes. The manager sets op and signals request;
  * the engine does it, clears op and signals done. */
@@ -174,6 +206,12 @@ typedef struct {
     volatile ULONGLONG least_commit;    /* least that Windows had left to promise */
     volatile LONG net_error, sessions, bad_request;
     volatile LONG rehearse, largest;
+    volatile LONG alive, least_alive;   /* connections now, and fewest since all were up */
+    volatile DWORD service_pid;         /* of Windows' iSCSI service */
+    volatile LONG alarm_dry, alarm_early;
+    volatile LONG seen_pid, seen_error;
+    volatile LONG offered, refused;     /* most connections Windows wants; code line of the last failed login */
+    volatile LONG repeated, recovered, reassigned, last_reset, erl, added, add_error;
     volatile LONG resets, closed;       /* reset requests; code line where the last connection ended */
     volatile LONG slowest, slowest_idle;    /* ms: longest request, longest time without any while connected */
     volatile LONG op;
@@ -207,18 +245,63 @@ static int no_buffers(void)
     return 1;
 }
 
-static slot *g_by_itt[SLOTS];           /* commands still receiving data */
 static void slot_free_(slot *c);
+static void left(conn *k) { InterlockedDecrement(&k->inflight); InterlockedDecrement(&g_inflight); }
 
-/* Afterwards no request received so far will still change anything. */
-static void cancel_all(void)
+/* Forget commands that were still receiving data. Only on the connection's thread. */
+static void forget(conn *k, int all)
 {
     int i;
-    EnterCriticalSection(&g_send);
-    g_generation++;
-    LeaveCriticalSection(&g_send);
-    for (i = 0; i < SLOTS; i++) if (g_by_itt[i]) { slot *c = g_by_itt[i]; g_by_itt[i] = NULL; InterlockedDecrement(&g_inflight); slot_free_(c); }
-    while (g_inflight) Sleep(1);
+    for (i = 0; i < SLOTS; i++) {
+        slot *c = k->by_itt[i];
+        if (c && (all || c->session != k->generation)) { k->by_itt[i] = NULL; left(k); slot_free_(c); }
+    }
+}
+static HANDLE g_accepted, g_respare;
+static int receiving(conn *k) { int i, n = 0; for (i = 0; i < SLOTS; i++) n += k->by_itt[i] != NULL; return n; }
+
+/* Afterwards no request received so far on this connection will change anything. */
+static void cancel(conn *k)
+{
+    InterlockedIncrement(&g_draining);
+    EnterCriticalSection(&k->send);
+    k->generation++;
+    LeaveCriticalSection(&k->send);
+    forget(k, 1);
+    while (k->inflight) Sleep(1);
+    InterlockedDecrement(&g_draining);
+}
+
+/* The same for the whole session, on behalf of connection me. */
+static void cancel_session(conn *me)
+{
+    int i;
+    cancel(me);
+    for (i = 0; i < CONNS; i++) {
+        conn *k = &g_conn[i];
+        if (k == me || k->mode != 1) continue;
+        EnterCriticalSection(&k->send);
+        k->generation++;
+        LeaveCriticalSection(&k->send);
+        InterlockedExchange(&k->purge, 1);      /* its own thread forgets the rest */
+        while (k->mode == 1 && k->inflight > receiving(k)) Sleep(1);
+    }
+}
+
+/* A command number has arrived. Returns 0 if it had before. */
+static int number(uint32_t sn)
+{
+    uint32_t d;
+    int fresh;
+    EnterCriticalSection(&g_session);
+    d = sn - g_exp_cmd;
+    fresh = d < 64 && !(g_seen >> d & 1);
+    if (fresh) {
+        g_seen |= 1ull << d;
+        while (g_seen & 1) { g_seen >>= 1; g_exp_cmd++; }
+    } else InterlockedIncrement(&g_shared->repeated);
+    LeaveCriticalSection(&g_session);
+    return fresh;
 }
 
 static int recv_all(SOCKET s, void *p, uint32_t n)
@@ -233,8 +316,8 @@ static int recv_all(SOCKET s, void *p, uint32_t n)
     return 1;
 }
 
-/* Header and data in one call. g_send is held. */
-static int send_pdu(uint8_t *h, const void *data, uint32_t n)
+/* Header and data in one call. k->send is held. */
+static int send_pdu(conn *c, uint8_t *h, const void *data, uint32_t n)
 {
     static char zero[4];
     WSABUF b[3];
@@ -243,16 +326,17 @@ static int send_pdu(uint8_t *h, const void *data, uint32_t n)
     b[0].buf = (char *)h; b[0].len = 48;
     if (n) { b[k].buf = (char *)data; b[k++].len = n; }
     if (n & 3) { b[k].buf = zero; b[k++].len = 4 - (n & 3); }
-    while (WSASend(g_s, b, k, &sent, 0, NULL, NULL)) if (!no_buffers()) return 0;
+    while (WSASend(c->s, b, k, &sent, 0, NULL, NULL)) if (!no_buffers()) return 0;
     return sent == want;
 }
 
-static void put_sn(uint8_t *h, int advance)
+static void put_sn(conn *k, uint8_t *h, int advance)
 {
-    put32(h + 24, g_stat_sn);
-    if (advance) g_stat_sn++;
-    put32(h + 28, g_exp_cmd);
-    put32(h + 32, g_exp_cmd + WINDOW - 1 - min(WINDOW, (uint32_t)g_inflight));
+    uint32_t e = k->mode == 2 ? k->own_exp : g_exp_cmd;
+    put32(h + 24, k->stat_sn);
+    if (advance) k->stat_sn++;
+    put32(h + 28, e);
+    put32(h + 32, e + WINDOW - 1 - min(WINDOW, (uint32_t)g_inflight));
 }
 
 static void fail_cmd(slot *c, uint8_t key, uint8_t asc, uint8_t ascq)
@@ -265,6 +349,7 @@ static void fail_cmd(slot *c, uint8_t key, uint8_t asc, uint8_t ascq)
 
 static void slot_free_(slot *c)
 {
+    c->active = 0;
     EnterCriticalSection(&g_q);
     c->next = g_free;
     g_free = c;
@@ -274,28 +359,29 @@ static void slot_free_(slot *c)
 
 static void finish(slot *c)
 {
+    conn *k = c->conn;
     uint8_t h[48];
     uint32_t off = 0, sn = 0, moved = (c->bhs[1] & 0x40) ? c->reply : c->got;
     uint8_t residual = moved < c->edtl ? 2 : 0;
     if (c->since) { c->since = 0; InterlockedDecrement(&g_waiting); }
     { LONG ms = (LONG)(GetTickCount64() - c->came); if (ms > g_shared->slowest) g_shared->slowest = ms; }
-    EnterCriticalSection(&g_send);
+    EnterCriticalSection(&k->send);
     InterlockedDecrement(&g_inflight);
-    if (c->session != g_generation) goto out;       /* that connection is gone */
+    if (c->session != k->generation) goto out;      /* that connection is gone */
     while (c->status == 0 && off < c->reply) {
-        uint32_t n = min(c->reply - off, min(g_peer_seg, SEG));
+        uint32_t n = min(c->reply - off, min(k->peer_seg, SEG));
         int last = off + n == c->reply;
         memset(h, 0, 48);
         h[0] = 0x25;
         h[1] = last ? 0x81 | residual : 0;
         put32(h + 16, c->itt);
         put32(h + 20, 0xFFFFFFFF);
-        put_sn(h, last);
+        put_sn(k, h, last);
         if (!last) put32(h + 24, 0);
         put32(h + 36, sn++);
         put32(h + 40, off);
         if (last) put32(h + 44, c->edtl - moved);
-        if (!send_pdu(h, c->data + off, n)) break;
+        if (!send_pdu(k, h, c->data + off, n)) break;
         off += n;
     }
     if (c->status || !c->reply) {
@@ -305,14 +391,15 @@ static void finish(slot *c)
         h[1] = 0x80 | residual;
         h[3] = c->status;
         put32(h + 16, c->itt);
-        put_sn(h, 1);
+        put_sn(k, h, 1);
         put32(h + 44, c->edtl - moved);
         memcpy(s + 2, c->sense, 18);
-        send_pdu(h, s, c->status ? 20 : 0);
+        send_pdu(k, h, s, c->status ? 20 : 0);
     }
 out:
-    LeaveCriticalSection(&g_send);
+    LeaveCriticalSection(&k->send);
     slot_free_(c);
+    InterlockedDecrement(&k->inflight);
 }
 
 static void reply(slot *c, const void *p, uint32_t n) { c->reply = min(n, c->edtl); memcpy(c->data, p, c->reply); }
@@ -444,7 +531,7 @@ static DWORD WINAPI worker(void *arg)
         g_head = c->next;
         if (!g_head) g_tail = NULL;
         LeaveCriticalSection(&g_q);
-        if (c->session != g_generation) {
+        if (c->session != c->conn->generation) {
             if (c->checking) InterlockedExchange(&g_shared->check, CHECK_NONE);
             finish(c);
             continue;
@@ -471,8 +558,10 @@ static void queue(slot *c)
     WakeConditionVariable(&g_cv);
 }
 
-/* Windows' iSCSI driver does not survive memory running out completely: it
- * loses its connection, and needs paged-out data to connect again. So memory
+#define FULL_MS 1000                /* no gain for this long means memory is full, as in the driver */
+
+/* When memory runs out completely, Windows' iSCSI driver can lose connections.
+ * It survives that unless it loses all of them, but not quickly. So memory
  * counts as full a little earlier here: when little is free, the store already
  * holds a large part of RAM, and what arrives hardly compresses. Data that
  * compresses 2.5:1 or better cannot fill that part, as the disk is no larger
@@ -492,7 +581,7 @@ static int nearly_full(const xr_stats *st, ULONGLONG now)
     if (!poor || (uint64_t)mem < m.ullTotalPhys / 5 * 2 || m.ullAvailPhys > m.ullTotalPhys / 12) { since = 0; return 0; }
     if (!since) since = now;
     g_shared->early_avail = m.ullAvailPhys;
-    return now - since >= 100;
+    return now - since >= FULL_MS / 2;
 }
 
 /* The same policy as maint_main in driver/xram.c, which explains it. */
@@ -528,8 +617,8 @@ static DWORD WINAPI maintenance(void *arg)
         xr_get_stats(g.store, &st);
         gain = (st.pages_zstd + st.pages_raw + st.pages_fill) * XR_PAGE - (st.mem_bytes - st.reserve_bytes);
         if (full || st.reserve_bytes > RESERVE / 4 * 3 || !dry || gain > base + (4 << 20)) { dry = now; base = gain; }
-        else if (now - dry > 200) SetEvent(g_full);
-        if (nearly_full(&st, now) && !alarm) SetEvent(g_full);
+        else if (now - dry > FULL_MS) { if (!alarm) g_shared->alarm_dry++; SetEvent(g_full); }
+        if (nearly_full(&st, now) && !alarm) { g_shared->alarm_early++; SetEvent(g_full); }
         st.reserve_bytes += (int64_t)n * XR_BLOCK;      /* held, but free to use */
         st.mem_bytes += (int64_t)n * XR_BLOCK;
         g_shared->stats = st;
@@ -548,13 +637,13 @@ static int solicit(slot *c)
     c->asked = c->got + n;
     put32(h + 16, c->itt);
     put32(h + 20, (uint32_t)(c - g_slots));
-    EnterCriticalSection(&g_send);
-    put_sn(h, 0);
+    EnterCriticalSection(&c->conn->send);
+    put_sn(c->conn, h, 0);
     put32(h + 36, c->r2t_sn++);
     put32(h + 40, c->got);
     put32(h + 44, n);
-    ok = send_pdu(h, NULL, 0);
-    LeaveCriticalSection(&g_send);
+    ok = send_pdu(c->conn, h, NULL, 0);
+    LeaveCriticalSection(&c->conn->send);
     return ok;
 }
 
@@ -571,141 +660,212 @@ static const char *find_key(const char *t, uint32_t n, const char *key)
 
 static int add_key(char *o, int n, const char *k, const char *v) { return n + sprintf(o + n, "%s=%s", k, v) + 1; }
 
-/* Returns 0 on error, 1 to log in for work, 2 for discovery. */
-static int login(SOCKET s)
+/* Only Windows' own driver may see the contents of memory: the other end of
+ * the connection has to belong to the kernel (process 4), or to the process of
+ * Windows' iSCSI service, for which the driver opens the first ones. Ordinary
+ * users have no access to either. */
+#define TCP_TABLE_BYTES (1u << 20)
+static int from_kernel(SOCKET s)
 {
-    static char in[16384];
-    int discovery = 0, told = 0;
-    for (;;) {
-        uint8_t q[48], h[48] = { 0 };
-        char out[1024];
-        const char *v;
-        uint32_t n;
-        int len = 0, csg, nsg;
-        if (!recv_all(s, q, 48) || (q[0] & 0x3F) != 0x03) return 0;
-        n = q[5] << 16 | q[6] << 8 | q[7];
-        if (n >= sizeof in - 4 || q[4] || !recv_all(s, in, (n + 3) & ~3u)) return 0;
-        in[n] = 0;
-        csg = q[1] >> 2 & 3;
-        nsg = q[1] & 3;
-        if ((v = find_key(in, n, "SessionType")) != NULL) discovery = !strcmp(v, "Discovery");
-        if ((v = find_key(in, n, "MaxRecvDataSegmentLength")) != NULL) g_peer_seg = max(512, strtoul(v, NULL, 10));
-        if (find_key(in, n, "AuthMethod")) len = add_key(out, len, "AuthMethod", "None");
-        if (csg == 0 && !discovery && !told) { len = add_key(out, len, "TargetPortalGroupTag", "1"); told = 1; }
-        if (csg == 1) {
-            static const char *const fixed[][2] = {
-                { "HeaderDigest", "None" }, { "DataDigest", "None" }, { "ErrorRecoveryLevel", "0" }, { "InitialR2T", "No" }, { "ImmediateData", "Yes" },
-                { "MaxBurstLength", "262144" }, { "FirstBurstLength", "262144" }, { "MaxConnections", "1" }, { "MaxOutstandingR2T", "1" },
-                { "DefaultTime2Wait", "0" }, { "DefaultTime2Retain", "0" }, { "DataPDUInOrder", "Yes" }, { "DataSequenceInOrder", "Yes" } };
-            size_t i;
-            for (i = 0; i < ARRAYSIZE(fixed); i++) if (find_key(in, n, fixed[i][0])) len = add_key(out, len, fixed[i][0], fixed[i][1]);
-            if (!discovery && !told) { len = add_key(out, len, "TargetPortalGroupTag", "1"); told = 1; }
-            len = add_key(out, len, "MaxRecvDataSegmentLength", "262144");
-        }
-        g_exp_cmd = be32(q + 24);
-        h[0] = 0x23;
-        h[1] = q[1] & 0x8F;                 /* agree to the stage it asks for */
-        memcpy(h + 8, q + 8, 6);
-        if ((q[1] & 0x80) && nsg == 3) h[15] = 1;
-        memcpy(h + 16, q + 16, 4);
-        g_s = s;
-        put_sn(h, 1);
-        if (!send_pdu(h, out, len)) return 0;
-        if ((q[1] & 0x80) && nsg == 3) return discovery ? 2 : 1;
+    static BYTE buf[TCP_TABLE_BYTES];
+    struct sockaddr_in a, b;
+    int la = sizeof a, lb = sizeof b, try, yes = 0;
+    MIB_TCPTABLE_OWNER_PID *t = (MIB_TCPTABLE_OWNER_PID *)buf;
+    DWORD n, i, e = 1;
+    if (getpeername(s, (struct sockaddr *)&a, &la) || getsockname(s, (struct sockaddr *)&b, &lb)) return 0;
+    EnterCriticalSection(&g_table);
+    for (try = 0; e && try < 50; try++) {       /* can fail while memory is short */
+        if (try) Sleep(10);
+        n = TCP_TABLE_BYTES;
+        e = GetExtendedTcpTable(t, &n, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+    }
+    for (i = 0; !e && i < t->dwNumEntries; i++)
+        if (t->table[i].dwLocalAddr == a.sin_addr.s_addr && (WORD)t->table[i].dwLocalPort == a.sin_port &&
+            t->table[i].dwRemoteAddr == b.sin_addr.s_addr && (WORD)t->table[i].dwRemotePort == b.sin_port) { yes = t->table[i].dwOwningPid == 4 || (t->table[i].dwOwningPid && t->table[i].dwOwningPid == g_shared->service_pid); g_shared->seen_pid = (LONG)t->table[i].dwOwningPid; }
+    if (e || !yes) g_shared->seen_error = e ? (LONG)e : -(LONG)t->dwNumEntries;
+    LeaveCriticalSection(&g_table);
+    return yes;
+}
+
+/* End other connections of the session: all, or the one with this number. Waits
+ * until nothing they had received can change anything any more. */
+static void end_others(conn *me, int cid)
+{
+    int i;
+    for (i = 0; i < CONNS; i++) {
+        conn *k = &g_conn[i];
+        if (k == me || k->mode != 1 || (cid >= 0 && k->cid != cid)) continue;
+        shutdown(k->s, SD_BOTH);
+        while (k->mode == 1 && (cid < 0 || k->cid == cid)) Sleep(1);
     }
 }
 
-/* Only Windows' own driver may see the contents of memory: the other end of
- * the connection has to belong to the kernel (process 4). Discovery comes from
- * the iSCSI service and gives nothing away but the name. */
-#define TCP_TABLE_BYTES (1u << 20)
-static DWORD peer_process(SOCKET s, BYTE *buf)
+#define REFUSE do { g_shared->refused = __LINE__; return 0; } while (0)
+/* Returns 0 on error, 1 to log in for work, 2 for discovery. */
+static int login(conn *k)
 {
-    struct sockaddr_in a, b;
-    int la = sizeof a, lb = sizeof b;
-    MIB_TCPTABLE_OWNER_PID *t = (MIB_TCPTABLE_OWNER_PID *)buf;
-    DWORD n = TCP_TABLE_BYTES, i;
-    if (getpeername(s, (struct sockaddr *)&a, &la) || getsockname(s, (struct sockaddr *)&b, &lb)) return 0;
-    if (GetExtendedTcpTable(t, &n, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)) return 0;
-    for (i = 0; i < t->dwNumEntries; i++)
-        if (t->table[i].dwLocalAddr == a.sin_addr.s_addr && (WORD)t->table[i].dwLocalPort == a.sin_port &&
-            t->table[i].dwRemoteAddr == b.sin_addr.s_addr && (WORD)t->table[i].dwRemotePort == b.sin_port) return t->table[i].dwOwningPid;
-    return 0;
+    int discovery = 0, told = 0, first = 1;
+    uint16_t tsih = 0;
+    for (;;) {
+        uint8_t q[48], h[48] = { 0 };
+        char out[1024], erl[8], most[8];
+        const char *v;
+        uint32_t n;
+        int len = 0, csg, nsg, last;
+        if (!recv_all(k->s, q, 48) || (q[0] & 0x3F) != 0x03) REFUSE;
+        n = q[5] << 16 | q[6] << 8 | q[7];
+        if (n >= sizeof k->in - 4 || q[4] || !recv_all(k->s, k->in, (n + 3) & ~3u)) REFUSE;
+        k->in[n] = 0;
+        csg = q[1] >> 2 & 3;
+        nsg = q[1] & 3;
+        last = (q[1] & 0x80) && nsg == 3;
+        if ((v = find_key(k->in, n, "SessionType")) != NULL) discovery = !strcmp(v, "Discovery");
+        if ((v = find_key(k->in, n, "MaxRecvDataSegmentLength")) != NULL) k->peer_seg = max(512, strtoul(v, NULL, 10));
+        h[0] = 0x23;
+        memcpy(h + 8, q + 8, 6);
+        memcpy(h + 16, q + 16, 4);
+        if (first) {
+            first = 0;
+            k->own_exp = be32(q + 24);
+            k->cid = (uint16_t)(q[20] << 8 | q[21]);
+            tsih = (uint16_t)(q[14] << 8 | q[15]);
+            if (!discovery) {
+                int known;
+                if (!from_kernel(k->s)) REFUSE;
+                if (!tsih) {                /* a new session replaces the old one */
+                    end_others(k, -1);
+                    EnterCriticalSection(&g_session);
+                    if (!++g_tsih) g_tsih = 1;
+                    tsih = g_tsih;
+                    g_exp_cmd = be32(q + 24);
+                    g_seen = 0;
+                    LeaveCriticalSection(&g_session);
+                    known = 1;
+                    InterlockedIncrement(&g_shared->sessions);
+                } else known = tsih == g_tsih;
+                if (!known) {
+                    h[36] = 2; h[37] = 0x0A;    /* no such session */
+                    put_sn(k, h, 1);
+                    send_pdu(k, h, NULL, 0);
+                    REFUSE;
+                }
+                end_others(k, k->cid);
+            }
+        }
+        if (find_key(k->in, n, "AuthMethod")) len = add_key(out, len, "AuthMethod", "None");
+        if (csg == 0 && !discovery && !told) { len = add_key(out, len, "TargetPortalGroupTag", "1"); told = 1; }
+        if (csg == 1) {
+            const char *const fixed[][2] = {
+                { "HeaderDigest", "None" }, { "DataDigest", "None" }, { "ErrorRecoveryLevel", erl }, { "InitialR2T", "No" }, { "ImmediateData", "Yes" },
+                { "MaxBurstLength", "262144" }, { "FirstBurstLength", "262144" }, { "MaxConnections", most }, { "MaxOutstandingR2T", "1" },
+                { "DefaultTime2Wait", "0" }, { "DefaultTime2Retain", "0" }, { "DataPDUInOrder", "Yes" }, { "DataSequenceInOrder", "Yes" } };
+            size_t i;
+            v = find_key(k->in, n, "ErrorRecoveryLevel");
+            sprintf(erl, "%lu", v ? min(strtoul(v, NULL, 10), RECOVERY) : 0);
+            if ((v = find_key(k->in, n, "MaxConnections")) != NULL) g_shared->offered = strtoul(v, NULL, 10);
+            sprintf(most, "%lu", v ? min(strtoul(v, NULL, 10), CONNS) : 1);
+            if ((v = find_key(k->in, n, "ErrorRecoveryLevel")) != NULL) g_shared->erl = strtoul(v, NULL, 10) * 10 + strtoul(erl, NULL, 10);
+            for (i = 0; i < ARRAYSIZE(fixed); i++) if (find_key(k->in, n, fixed[i][0])) len = add_key(out, len, fixed[i][0], fixed[i][1]);
+            if (!discovery && !told) { len = add_key(out, len, "TargetPortalGroupTag", "1"); told = 1; }
+            len = add_key(out, len, "MaxRecvDataSegmentLength", "262144");
+        }
+        h[1] = q[1] & 0x8F;                 /* agree to the stage it asks for */
+        h[14] = q[14]; h[15] = q[15];
+        if (last && discovery) h[15] = 1;
+        else if (last) { h[14] = (uint8_t)(tsih >> 8); h[15] = (uint8_t)tsih; }
+        if (last) k->mode = discovery ? 2 : 1;
+        put_sn(k, h, 1);
+        if (!send_pdu(k, h, out, len)) REFUSE;
+        if (last) return k->mode;
+    }
 }
-
-static int receiving(void) { int i, n = 0; for (i = 0; i < SLOTS; i++) n += g_by_itt[i] != NULL; return n; }
 
 /* Why the connection ended. Windows may crash next, as it can hardly connect
  * again while memory is short, and the name of a thread is seen in its dump. */
-static void ended(int line)
+static void ended(conn *k, int line)
 {
-    wchar_t t[160];
+    wchar_t t[200];
     int e = WSAGetLastError();
     g_shared->closed = line;
-    swprintf(t, 160, L"ended: line %d error %d inflight %ld resets %ld slowest %ld pause %ld retries %lld commit %llu", line, e, g_inflight, g_shared->resets,
+    swprintf(t, 200, L"ended: line %d error %d cid %u inflight %ld/%ld alive %ld resets %ld slowest %ld pause %ld retries %lld commit %llu", line, e, k->cid, k->inflight, g_inflight, g_shared->alive, g_shared->resets,
              g_shared->slowest, g_shared->slowest_idle, g_shared->net_retries, g_shared->least_commit >> 20);
     SetThreadDescription(GetCurrentThread(), t);
 }
-#define ENDED do { ended(__LINE__); return; } while (0)
+#define ENDED do { ended(k, __LINE__); return; } while (0)
 /* Answers a small read at once: a program is waiting for it, and waking a
  * worker takes longer than the work itself. */
 #define DIRECT_PAGES 16
-static xr_worker *g_direct;
 static int direct_read(slot *c)
 {
     const uint8_t *b = c->bhs + 32;
     uint32_t n = b[0] == 0x28 ? b[7] << 8 | b[8] : b[0] == 0x88 ? be32(b + 10) : 0;
-    if (!n || n > DIRECT_PAGES || !execute(c, g_direct)) return 0;
+    if (!n || n > DIRECT_PAGES || !execute(c, c->conn->direct)) return 0;
     finish(c);
     return 1;
 }
 
-static void serve(SOCKET s)
+static int drain_data(conn *k, uint32_t n)
 {
-    static uint8_t text[8192];
-    static BYTE table[TCP_TABLE_BYTES];
-    slot **by_itt = g_by_itt;
+    n = (n + 3) & ~3u;
+    while (n) { uint32_t m = min(n, sizeof k->text); if (!recv_all(k->s, k->text, m)) return 0; n -= m; }
+    return 1;
+}
+
+static void serve(conn *k)
+{
+    SOCKET s = k->s;
+    slot **by_itt = k->by_itt;
     int mode, i;
     DWORD limit = 5000;
-    cancel_all();
-    /* Nobody else may keep the only connection busy. */
+    /* Nobody else may keep a connection busy. */
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit);
-    mode = login(s);
-    if (!mode || (mode == 1 && peer_process(s, table) != 4)) ENDED;
-    if (mode == 1) { limit = 0; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit); InterlockedIncrement(&g_shared->sessions); }
+    mode = login(k);
+    if (!mode) ENDED;
+    if (mode == 1) {
+        LONG a = InterlockedIncrement(&g_shared->alive);
+        if (a == USE_CONNS) g_shared->least_alive = a;
+        limit = 0;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit);
+    }
     for (;;) {
         uint8_t q[48], h[48] = { 0 };
         uint32_t n;
         slot *c;
         ULONGLONG t = GetTickCount64();
+        int fresh;
         if (!recv_all(s, q, 48) || q[4]) ENDED;
         t = GetTickCount64() - t;
         if (mode == 1 && (LONG)t > g_shared->slowest_idle) g_shared->slowest_idle = (LONG)t;
+        if (InterlockedExchange(&k->purge, 0)) forget(k, 0);
         n = q[5] << 16 | q[6] << 8 | q[7];
         if (n > SEG) ENDED;
+        fresh = 1;
+        /* data and SNACKs carry no command number */
+        if ((q[0] & 0x3F) != 0x05 && (q[0] & 0x3F) != 0x10 && !(q[0] & 0x40)) { if (mode == 1) fresh = number(be32(q + 24)); else k->own_exp++; }
         switch (q[0] & 0x3F) {
         case 0x01:                          /* SCSI command */
             if (mode != 1) ENDED;
+            if (!fresh) { if (!drain_data(k, n)) ENDED; break; }
+            while (g_draining) Sleep(1);    /* a connection has ended, and what it had begun comes first */
             EnterCriticalSection(&g_q);
             while (!g_free) SleepConditionVariableCS(&g_free_cv, &g_q, INFINITE);
             c = g_free;
             g_free = c->next;
             LeaveCriticalSection(&g_q);
             memcpy(c->bhs, q, 48);
-            memcpy(&c->itt, q + 16, 4);
+            c->conn = k;
             c->itt = be32(q + 16);
             c->edtl = be32(q + 20);
             c->got = c->asked = c->r2t_sn = c->reply = c->done = 0;
             c->since = c->checking = 0;
             c->came = GetTickCount64();
             c->status = 0;
-            c->session = g_generation;
+            c->session = k->generation;
+            c->active = 1;
             for (i = 0; by_itt[i]; i++) {}
             by_itt[i] = c;
-            EnterCriticalSection(&g_send);
-            if (!(q[0] & 0x40)) g_exp_cmd++;
+            InterlockedIncrement(&k->inflight);
             InterlockedIncrement(&g_inflight);
-            LeaveCriticalSection(&g_send);
             if ((LONG)c->edtl > g_shared->largest) g_shared->largest = (LONG)c->edtl;
             if (c->edtl > XFER || n > c->edtl) ENDED;
             if (n && !recv_all(s, c->data, (n + 3) & ~3u)) ENDED;
@@ -715,7 +875,7 @@ static void serve(SOCKET s)
             break;
         case 0x05:                          /* data for a write */
             for (i = 0; i < SLOTS && !(by_itt[i] && by_itt[i]->itt == be32(q + 16)); i++) {}
-            if (i == SLOTS) ENDED;
+            if (i == SLOTS) { if (!drain_data(k, n)) ENDED; break; }        /* of a command that was cancelled */
             c = by_itt[i];
             if (be32(q + 40) != c->got || n > c->edtl - c->got || !recv_all(s, c->data + c->got, (n + 3) & ~3u)) ENDED;
             c->got += n;
@@ -723,54 +883,90 @@ static void serve(SOCKET s)
             else if ((q[1] & 0x80) && !solicit(c)) ENDED;
             break;
         case 0x00:                          /* ping */
-            if (n > sizeof text - 4 || (n && !recv_all(s, text, (n + 3) & ~3u))) ENDED;
-            EnterCriticalSection(&g_send);
-            if (!(q[0] & 0x40)) g_exp_cmd++;
+            if (n > sizeof k->text - 4 || (n && !recv_all(s, k->text, (n + 3) & ~3u))) ENDED;
             if (be32(q + 16) != 0xFFFFFFFF) {
+                EnterCriticalSection(&k->send);
                 h[0] = 0x20; h[1] = 0x80;
                 memcpy(h + 16, q + 16, 4);
                 put32(h + 20, 0xFFFFFFFF);
-                put_sn(h, 1);
-                send_pdu(h, text, n);
+                put_sn(k, h, 1);
+                send_pdu(k, h, k->text, n);
+                LeaveCriticalSection(&k->send);
             }
-            LeaveCriticalSection(&g_send);
             break;
         case 0x04: {                        /* text: list of targets */
             char out[256];
             int len;
-            if (n > sizeof text - 4 || (n && !recv_all(s, text, (n + 3) & ~3u))) ENDED;
+            if (n > sizeof k->text - 4 || (n && !recv_all(s, k->text, (n + 3) & ~3u))) ENDED;
             len = add_key(out, 0, "TargetName", IQN);
             len = add_key(out, len, "TargetAddress", "127.0.0.1:3260,1");
-            EnterCriticalSection(&g_send);
-            if (!(q[0] & 0x40)) g_exp_cmd++;
+            EnterCriticalSection(&k->send);
             h[0] = 0x24; h[1] = 0x80;
             memcpy(h + 16, q + 16, 4);
             put32(h + 20, 0xFFFFFFFF);
-            put_sn(h, 1);
-            send_pdu(h, out, len);
-            LeaveCriticalSection(&g_send);
+            put_sn(k, h, 1);
+            send_pdu(k, h, out, len);
+            LeaveCriticalSection(&k->send);
             break;
         }
         case 0x02:                          /* abort or reset */
             InterlockedIncrement(&g_shared->resets);
-            if ((q[1] & 0x7F) != 1) { cancel_all(); }
-            else for (i = 0; i < SLOTS; i++) if (by_itt[i] && by_itt[i]->itt == be32(q + 20)) { c = by_itt[i]; by_itt[i] = NULL; InterlockedDecrement(&g_inflight); slot_free_(c); }
-            while (g_inflight > receiving()) Sleep(1);      /* nothing old may be written later */
-            /* fall through */
-        case 0x06:                          /* logout */
-            EnterCriticalSection(&g_send);
-            if (!(q[0] & 0x40)) g_exp_cmd++;
+            g_shared->last_reset = q[1] & 0x7F;
+            if (mode != 1) ENDED;
+            if ((q[1] & 0x7F) == 14) {      /* continue a command of a connection that ended */
+                InterlockedIncrement(&g_shared->reassigned);
+                h[2] = 1;                   /* not known: send it again */
+            } else if ((q[1] & 0x7F) != 1) cancel_session(k);
+            else {
+                uint32_t itt = be32(q + 20);
+                for (i = 0; i < SLOTS; i++) if (by_itt[i] && by_itt[i]->itt == itt) { c = by_itt[i]; by_itt[i] = NULL; left(k); slot_free_(c); }
+                /* nothing old may be written later */
+                for (i = 0; i < SLOTS; i++) while (g_slots[i].active && g_slots[i].itt == itt && g_slots[i].conn->mode == 1 && GetTickCount64() - g_slots[i].came < 60000) Sleep(1);
+            }
+            goto answer;
+        case 0x06: {                        /* logout */
+            int why = q[1] & 0x7F, cid = q[20] << 8 | q[21];
+            if (mode == 1 && why && cid != k->cid) {        /* of another connection, which is lost */
+                InterlockedIncrement(&g_shared->recovered);
+                end_others(k, cid);
+                goto answer;
+            }
+            if (mode == 1 && !why) end_others(k, -1);
+        }
+answer:
+            EnterCriticalSection(&k->send);
             h[0] = (q[0] & 0x3F) | 0x20; h[1] = 0x80;
             memcpy(h + 16, q + 16, 4);
-            put_sn(h, 1);
-            send_pdu(h, NULL, 0);
-            LeaveCriticalSection(&g_send);
-            if ((q[0] & 0x3F) == 6) ENDED;
+            put_sn(k, h, 1);
+            send_pdu(k, h, NULL, 0);
+            LeaveCriticalSection(&k->send);
+            if ((q[0] & 0x3F) == 6 && !(mode == 1 && (q[1] & 0x7F) && (q[20] << 8 | q[21]) != k->cid)) ENDED;
             break;
         default:
             g_shared->bad_request = q[0];
             ENDED;
         }
+    }
+}
+
+/* One thread per connection. All exist from the start. */
+static DWORD WINAPI connection(void *arg)
+{
+    conn *k = (conn *)arg;
+    for (;;) {
+        WaitForSingleObject(k->wake, INFINITE);
+        k->stat_sn = 1;
+        k->peer_seg = 8192;
+        k->purge = 0;
+        serve(k);
+        shutdown(k->s, SD_BOTH);            /* frees those that are still sending */
+        cancel(k);
+        if (k->mode == 1) { LONG a = InterlockedDecrement(&g_shared->alive); if (a < g_shared->least_alive) g_shared->least_alive = a; }
+        k->mode = 0;
+        InterlockedExchange(&k->from->used, 1);
+        SetEvent(g_respare);
+        InterlockedExchange(&k->busy, 0);
+        SetEvent(g_accepted);
     }
 }
 
@@ -949,13 +1145,15 @@ static int connect_disk(void)
     ISCSI_UNIQUE_SESSION_ID sid;
     ISCSI_UNIQUE_CONNECTION_ID cid;
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc = scm ? OpenServiceW(scm, L"MSiSCSI", SERVICE_START | SERVICE_QUERY_STATUS) : NULL;
-    SERVICE_STATUS st = { 0 };
+    SERVICE_STATUS_PROCESS st = { 0 };
     ULONG e;
+    DWORD n;
     int i;
     if (!svc) return fail(L"open the iSCSI service");
     StartServiceW(svc, 0, NULL);
-    for (i = 0; i < 100 && QueryServiceStatus(svc, &st) && st.dwCurrentState != SERVICE_RUNNING; i++) Sleep(100);
+    for (i = 0; i < 100 && QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&st, sizeof st, &n) && st.dwCurrentState != SERVICE_RUNNING; i++) Sleep(100);
     if (st.dwCurrentState != SERVICE_RUNNING) return fail(L"start the iSCSI service");
+    g_shared->service_pid = st.dwProcessId;
     for (i = 0; i < 20; i++, Sleep(500)) {
         e = AddIScsiStaticTargetW((PWSTR)L"" IQN_W, NULL, 0, FALSE, NULL, NULL, NULL);
         e = LoginIScsiTargetW((PWSTR)L"" IQN_W, FALSE, NULL, ISCSI_ANY_INITIATOR_PORT, &portal, 0, NULL, NULL, 0, NULL, FALSE, &sid, &cid);
@@ -965,12 +1163,50 @@ static int connect_disk(void)
     return 1;
 }
 
+/* Adds one connection to our session. Returns Windows' error, or 0. */
+static ULONG add_connection(void)
+{
+    static BYTE buf[1 << 16];
+    ISCSI_TARGET_PORTALW portal = { L"", L"127.0.0.1", PORT };
+    ISCSI_SESSION_INFOW *s = (ISCSI_SESSION_INFOW *)buf;
+    ISCSI_UNIQUE_CONNECTION_ID cid;
+    ULONG n = sizeof buf, count = 0, i, e = GetIScsiSessionListW(&n, &count, s);
+    if (e) return e;
+    for (i = 0; i < count; i++) {
+        if (!s[i].TargetName || _wcsicmp(s[i].TargetName, L"" IQN_W)) continue;
+        return AddIScsiConnectionW(&s[i].SessionId, NULL, ISCSI_ANY_INITIATOR_PORT, &portal, 0, NULL, 0, NULL, &cid);
+    }
+    return ERROR_NOT_FOUND;
+}
+
+/* Keeps the number of connections up. Windows itself replaces one that was
+ * lost, within seconds; this is for those that never came, or are gone. */
+static DWORD WINAPI connector(void *arg)
+{
+    int missing = 0, all = 0;
+    (void)arg;
+    for (;; Sleep(500)) {
+        ULONG e;
+        if (g_shared->alive >= USE_CONNS) {
+            if (!all) { stamp(); say(L"%d connections.", USE_CONNS); }
+            all = 1;
+            missing = 0;
+            continue;
+        }
+        if (all && ++missing < 40) continue;
+        e = add_connection();
+        g_shared->add_error = (LONG)e;
+        if (!e) InterlockedIncrement(&g_shared->added);
+        else if (all) missing = 0;
+    }
+}
+
 static void print_status(void)
 {
     xr_stats s = g_shared->stats;
-    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, resets %ld, rehearsal %ld, largest %ld KB, ended at line %ld, slowest request %ld ms, longest pause %ld ms, early alarm at %llu MB, least commit left %llu MB",
+    say(L"stored %lld MB in %lld MB; incompressible %lld MB, released %lld MB, gaps read %lld, checked %lld, errors: memory %lld, corrupt %lld, released too early %lld; connections %ld, network error %ld, retries %lld, bad request %ld, resets %ld (%ld), alive %ld, least %ld, added %ld (0x%08lX), repeated %ld, recovered %ld, reassigned %ld, erl %ld, offered %ld, refused at line %ld (process %ld, %ld), rehearsal %ld, largest %ld KB, ended at line %ld, slowest request %ld ms, longest pause %ld ms, alarms %ld full %ld early (at %llu MB), least commit left %llu MB",
         (s.pages_zstd + s.pages_raw + s.pages_fill) >> 8, (s.mem_bytes - s.reserve_bytes) >> 20, s.pages_raw >> 8, s.dropped >> 8, g_shared->gaps, g_shared->checked, s.err_nomem, s.err_corrupt, s.err_dropped,
-        g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->resets, g_shared->rehearse, g_shared->largest >> 10, g_shared->closed, g_shared->slowest, g_shared->slowest_idle, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
+        g_shared->sessions, g_shared->net_error, g_shared->net_retries, g_shared->bad_request, g_shared->resets, g_shared->last_reset, g_shared->alive, g_shared->least_alive, g_shared->added, g_shared->add_error, g_shared->repeated, g_shared->recovered, g_shared->reassigned, g_shared->erl, g_shared->offered, g_shared->refused, g_shared->seen_pid, g_shared->seen_error, g_shared->rehearse, g_shared->largest >> 10, g_shared->closed, g_shared->slowest, g_shared->slowest_idle, g_shared->alarm_dry, g_shared->alarm_early, g_shared->early_avail >> 20, g_shared->least_commit >> 20);
 }
 
 static DWORD WINAPI reporter(void *arg)
@@ -985,11 +1221,9 @@ static DWORD WINAPI reporter(void *arg)
 /* Opening a socket can wait for a paged-out page, so spare ones are opened in
  * advance, and replaced by a thread on which nothing depends. */
 #define SPARES 16
-typedef struct { SOCKET s; OVERLAPPED ov; char addr[64]; volatile LONG used; } spare;     /* used: 1 to be closed, 2 closed */
 static spare g_spare[SPARES];
 static SOCKET g_listen;
 static LPFN_ACCEPTEX g_accept;
-static HANDLE g_accepted, g_respare;
 
 static int open_spare(spare *p)
 {
@@ -1014,7 +1248,7 @@ static DWORD WINAPI spares(void *arg)
     for (;;) {
         WaitForSingleObject(g_respare, 1000);
         for (i = 0; i < SPARES; i++) {
-            if (!g_spare[i].used) continue;
+            if (!g_spare[i].used || g_spare[i].used == 3) continue;
             if (g_spare[i].used == 1) { g_spare[i].used = 2; closesocket(g_spare[i].s); }
             open_spare(&g_spare[i]);
         }
@@ -1029,6 +1263,7 @@ static DWORD WINAPI keep_warm(void *arg)
 {
     ULONG_PTR one, frame;
     u_long n;
+    int i;
     (void)arg;
     for (;;) {
         Sleep(20);
@@ -1036,7 +1271,7 @@ static DWORD WINAPI keep_warm(void *arg)
         SetEvent(g_maint);
         one = 1;
         if (AllocateUserPhysicalPages(GetCurrentProcess(), &one, &frame) && one) FreeUserPhysicalPages(GetCurrentProcess(), &one, &frame);
-        ioctlsocket(g_s, FIONREAD, &n);
+        for (i = 0; i < CONNS; i++) if (g_conn[i].mode == 1) ioctlsocket(g_conn[i].s, FIONREAD, &n);
     }
 }
 
@@ -1080,19 +1315,32 @@ static DWORD WINAPI rehearse(void *arg)
 /* For tests only: cuts the connection every so many seconds. */
 static DWORD WINAPI cut_often(void *arg)
 {
-    for (;;) { Sleep((DWORD)(ULONG_PTR)arg * 1000); shutdown(g_s, SD_BOTH); }
+    int i = 0, k;
+    for (;;) {
+        Sleep((DWORD)(ULONG_PTR)arg * 1000);
+        for (k = 0; k < CONNS; k++) { i = (i + 1) % CONNS; if (g_conn[i].mode == 1) { shutdown(g_conn[i].s, SD_BOTH); break; } }
+    }
 }
 
 static DWORD WINAPI listener(void *arg)
 {
-    int i;
+    int i, k;
     (void)arg;
     for (;;) {
         WaitForSingleObject(g_accepted, 100);
         for (i = 0; i < SPARES; i++) {
             spare *p = &g_spare[i];
             if (p->used || !HasOverlappedIoCompleted(&p->ov)) continue;
-            if (p->ov.Internal == 0 && !setsockopt(p->s, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&g_listen, sizeof g_listen)) serve(p->s);
+            for (k = 0; k < CONNS && g_conn[k].busy; k++) {}
+            if (k == CONNS) break;          /* until one ends */
+            if (p->ov.Internal == 0 && !setsockopt(p->s, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&g_listen, sizeof g_listen)) {
+                p->used = 3;
+                g_conn[k].busy = 1;
+                g_conn[k].from = p;
+                g_conn[k].s = p->s;
+                SetEvent(g_conn[k].wake);
+                continue;
+            }
             InterlockedExchange(&p->used, 1);
             SetEvent(g_respare);
         }
@@ -1136,7 +1384,9 @@ static int engine(void)
     if (!buf) die(L"allocate buffers");
     for (i = 0; i < SLOTS; i++) { g_slots[i].data = buf + (size_t)i * XFER; g_slots[i].next = g_free; g_free = &g_slots[i]; }
     InitializeCriticalSection(&g_q);
-    InitializeCriticalSection(&g_send);
+    InitializeCriticalSection(&g_session);
+    InitializeCriticalSection(&g_table);
+
     InitializeConditionVariable(&g_cv);
     InitializeConditionVariable(&g_free_cv);
     g_maint = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1150,7 +1400,14 @@ static int engine(void)
         if (!t) die(L"start workers");
         SetThreadPriority(t, THREAD_PRIORITY_LOWEST);
     }
-    if ((g_direct = xr_worker_create(1)) == NULL) die(L"allocate memory");
+    for (i = 0; i < CONNS; i++) {
+        conn *k = &g_conn[i];
+        InitializeCriticalSection(&k->send);
+        k->s = INVALID_SOCKET;
+        k->direct = xr_worker_create(1);
+        k->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!k->direct || !k->wake || !CreateThread(NULL, 256 << 10, connection, k, 0, NULL)) die(L"start threads");
+    }
     open_port();
     CreateThread(NULL, 0, rehearse, NULL, 0, NULL);
     if (cut) CreateThread(NULL, 0, cut_often, (void *)(ULONG_PTR)cut, 0, NULL);
@@ -1219,6 +1476,7 @@ static int manager(uint64_t mb, int swap, void (*started)(void))
     if (!g_log && !CreateThread(NULL, 0, reporter, NULL, 0, NULL)) return fail(L"start threads");
     if (!set_windows_options()) return fail(L"save settings");
     if (connect_disk()) return 1;
+    if (!CreateThread(NULL, 0, connector, NULL, 0, NULL)) return fail(L"start threads");
     say(L"Connected: %llu MB of compressed memory.", mb);
     if (!swap) { WaitForSingleObject(g_stop, INFINITE); return 0; }
     if (!guard_init(g_stop, g_full, 64 << 20)) return fail(L"start the out-of-memory guard");
