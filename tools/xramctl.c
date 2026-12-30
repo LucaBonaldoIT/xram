@@ -306,6 +306,7 @@ static int install(DWORD percent, DWORD size_mb)
     wcscpy(inf, self);
     wcscpy(wcsrchr(inf, L'\\') + 1, L"xram.inf");
     if (GetFileAttributesW(inf) == INVALID_FILE_ATTRIBUTES) return fail(inf);
+    if (service_enabled(L"xramd")) { say(L"error: xram is installed without its driver; remove that first: xramd uninstall"); return 1; }
     set = find_device(&dd);
     if (set == INVALID_HANDLE_VALUE) {
         static const wchar_t ids[] = HWID L"\0";

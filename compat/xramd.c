@@ -1189,7 +1189,7 @@ static int install(DWORD percent, DWORD size_mb)
     wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH + 16], cmd[MAX_PATH + 32];
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE), svc;
     if (!scm) return fail(L"service manager (run as administrator)");
-    if ((svc = OpenServiceW(scm, L"xramswap", SERVICE_QUERY_STATUS)) != NULL) { say(L"error: xram is installed with its driver; remove that first: xramctl uninstall"); return 1; }
+    if (service_enabled(L"xramswap")) { say(L"error: xram is installed with its driver; remove that first: xramctl uninstall"); return 1; }
     GetModuleFileNameW(NULL, self, MAX_PATH);
     ExpandEnvironmentStringsW(L"%ProgramFiles%\\xram", dir, MAX_PATH);
     CreateDirectoryW(dir, NULL);

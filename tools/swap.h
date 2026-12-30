@@ -21,6 +21,9 @@ int fail(const wchar_t *what);
 void stamp(void);
 int enable_privilege(const wchar_t *name);
 
+/* Is there such a service, and is it not disabled? */
+int service_enabled(const wchar_t *name);
+
 HANDLE open_disk(int n, DWORD access);
 int find_disk(void);
 int find_volume(int disk, wchar_t *out, DWORD cch);

@@ -334,3 +334,15 @@ unsigned pagefile_runs(HANDLE volume, ULONGLONG first_page, BYTE *buf, xram_run 
     }
     return 0;
 }
+
+int service_enabled(const wchar_t *name)
+{
+    static BYTE buf[8192];
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), s = m ? OpenServiceW(m, name, SERVICE_QUERY_CONFIG) : NULL;
+    QUERY_SERVICE_CONFIGW *c = (QUERY_SERVICE_CONFIGW *)buf;
+    DWORD n;
+    int on = s && QueryServiceConfigW(s, c, sizeof buf, &n) && c->dwStartType != SERVICE_DISABLED;
+    if (s) CloseServiceHandle(s);
+    if (m) CloseServiceHandle(m);
+    return on;
+}

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Runs the same program-switching tests with each kind of swap, on programs that
 # hold pages of real memory: C:\xram\sample.bin in the VM, made on the first run. Loads: "count MB seconds; ..."
-param([string]$Modes = 'windows,disk,xram', [string]$Loads = '8 700 30;10 700 30;12 700 30')
+param([string]$Modes = 'windows,disk,xram,compat', [string]$Loads = '8 700 30;10 700 30;12 700 30')
 foreach ($m in $Modes -split ',') {
     & "$PSScriptRoot\mode.ps1" $m
     $j = Start-Job -ArgumentList $PSScriptRoot, $Loads {
