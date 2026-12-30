@@ -37,7 +37,7 @@ jobs:
         run: build-tests.cmd iscsi
       - name: Lost connections
         shell: cmd
-        run: out\iscsi\iscsi_test.exe 20 1 60
+        run: for %%s in (1 2 3 4) do out\iscsi\iscsi_test.exe 20 %%s 15 || exit /b 1
       - name: Resets, and requests that arrive late
         shell: cmd
-        run: out\iscsi\iscsi_test.exe 20 5 20 1
+        run: for %%s in (5 6 7 8 9 10) do out\iscsi\iscsi_test.exe 20 %%s 20 1 || exit /b 1

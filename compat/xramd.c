@@ -241,12 +241,15 @@ static uint16_t g_tsih;
 
 #define CONNS 8                     /* at most; more than are used, for those that end */
 #define USE_CONNS 4
+
 typedef struct conn {
     SOCKET s;
     CRITICAL_SECTION send;
     uint32_t stat_sn, own_exp, peer_seg;
     volatile LONG generation, inflight, purge;
     volatile LONG life;             /* counts the connections that have ended here */
+    volatile LONG told;             /* life + 1 of the connection that was told to end */
+    volatile LONG idle;             /* waits for a request */
     volatile LONG mode;             /* 0 not logged in, 1 disk, 2 discovery */
     volatile LONG busy;
     uint16_t cid;
@@ -286,6 +289,8 @@ typedef struct {
     uint32_t scan;
     uint64_t dropped;
     volatile LONG64 saved;              /* bytes, by compressing again */
+    volatile ULONGLONG lend_until;      /* the engine gives up its stash until then, for a snapshot */
+    volatile LONG lent;
     uint32_t dict_bytes, dict_result;
     uint8_t dict[XRAM_DICT_MAX];
     volatile LONG check;            /* CHECK_ below: were these released pages in use? */
@@ -348,12 +353,13 @@ static void cancel_session(conn *me)
     cancel(me);
     for (i = 0; i < CONNS; i++) {
         conn *k = &g_conn[i];
+        LONG life = k->life;
         if (k == me || k->mode != 1) continue;
         EnterCriticalSection(&k->send);
         k->generation++;
         LeaveCriticalSection(&k->send);
         InterlockedExchange(&k->purge, 1);      /* its own thread forgets the rest */
-        while (k->mode == 1 && k->inflight > receiving(k)) Sleep(1);
+        while (k->life == life && k->inflight > receiving(k)) Sleep(1);
     }
 }
 
@@ -381,6 +387,20 @@ static int number(conn *k, uint32_t sn)
     if (fresh) { g_from[i].sn = sn; g_from[i].on = k; g_from[i].life = k->life; }
     LeaveCriticalSection(&g_session);
     return fresh;
+}
+
+/* Have the other connections taken in all that has arrived? With memory full,
+ * one can wait long for a free slot, with more commands behind it. */
+static int all_read(conn *me)
+{
+    int i;
+    for (i = 0; i < CONNS; i++) {
+        conn *k = &g_conn[i];
+        u_long more = 0;
+        if (k == me || k->mode != 1) continue;
+        if (!k->idle || (!ioctlsocket(k->s, FIONREAD, &more) && more)) return 0;
+    }
+    return 1;
 }
 
 static int recv_all(SOCKET s, void *p, uint32_t n)
@@ -740,7 +760,7 @@ static void explain_alarm(void)
 static DWORD WINAPI maintenance(void *arg)
 {
     static void *stash[STASH];
-    int n = 0, i, full, low = 0;
+    int n = 0, i, full, lend, low = 0;
     ULONGLONG next = 0, dry = 0;
     int64_t base = 0;
     (void)arg;
@@ -754,10 +774,14 @@ static DWORD WINAPI maintenance(void *arg)
         alarm = WaitForSingleObject(g_full, 0) == WAIT_OBJECT_0;
         g_closing = alarm;
         QueryMemoryResourceNotification(g_low, &low);
+        now = GetTickCount64();
+        lend = now < g_shared->lend_until;
+        if (lend) while (n) xr_block_free(stash[--n]);
+        InterlockedExchange(&g_shared->lent, lend);
         if (alarm && n) for (i = 0; i < 256 && n; i++) xr_block_free(stash[--n]);
         {
             full = xr_refill(g.store);
-            for (i = 0; full && !alarm && !low && i < 64 && n < STASH; i++) if ((stash[n] = xr_block_alloc()) != NULL) n++; else break;
+            for (i = 0; full && !alarm && !low && !lend && i < 64 && n < STASH; i++) if ((stash[n] = xr_block_alloc()) != NULL) n++; else break;
         }
         now = GetTickCount64();
         {
@@ -838,16 +862,25 @@ static int from_kernel(SOCKET s)
 }
 
 /* End other connections of the session: all, or the one with this number. Waits
- * until nothing they had received can change anything any more. */
-static void end_others(conn *me, int cid)
+ * until nothing they had received can change anything any more. The place of one
+ * that ended can be taken at once by its successor, with the same number: that
+ * one must not be waited for. Two can also have been asked to end each other:
+ * then the one that waits gives up, and 0 is returned. */
+static int end_others(conn *me, int cid)
 {
     int i;
     for (i = 0; i < CONNS; i++) {
         conn *k = &g_conn[i];
-        if (k == me || k->mode != 1 || (cid >= 0 && k->cid != cid)) continue;
+        LONG life = k->life;
+        if (k == me || k->mode != 1 || (cid >= 0 && k->cid != cid) || k->life != life) continue;
+        InterlockedExchange(&k->told, life + 1);
         shutdown(k->s, SD_BOTH);
-        while (k->mode == 1 && (cid < 0 || k->cid == cid)) Sleep(1);
+        while (k->life == life) {
+            if (me->told == me->life + 1) return 0;
+            Sleep(1);
+        }
     }
+    return 1;
 }
 
 #define REFUSE do { g_shared->refused = __LINE__; return 0; } while (0)
@@ -964,6 +997,9 @@ static int drain_data(conn *k, uint32_t n)
     return 1;
 }
 
+#ifndef LATE_POINT
+#define LATE_POINT                  /* the test waits here now and then */
+#endif
 static DWORD setting(const wchar_t *name);
 static void serve(conn *k)
 {
@@ -988,19 +1024,28 @@ static void serve(conn *k)
         slot *c;
         ULONGLONG t = GetTickCount64();
         int fresh;
+        LONG session;
+        k->idle = 1;
         if (!recv_all(s, q, 48) || q[4]) ENDED;
+        k->idle = 0;
         t = GetTickCount64() - t;
         if (mode == 1 && (LONG)t > g_shared->slowest_idle) g_shared->slowest_idle = (LONG)t;
         if (InterlockedExchange(&k->purge, 0)) forget(k, 0);
         n = q[5] << 16 | q[6] << 8 | q[7];
         if (n > SEG) ENDED;
         fresh = 1;
+        /* Before its number counts as arrived: from then on, a reset on another
+         * connection no longer waits for this command, which must then belong to
+         * what was cancelled. */
+        session = k->generation;
+        MemoryBarrier();
         /* data and SNACKs carry no command number */
         if ((q[0] & 0x3F) != 0x05 && (q[0] & 0x3F) != 0x10 && !(q[0] & 0x40)) { if (mode == 1) fresh = number(k, be32(q + 24)); else k->own_exp++; }
         switch (q[0] & 0x3F) {
         case 0x01:                          /* SCSI command */
             if (mode != 1) ENDED;
             if (!fresh) { if (!drain_data(k, n)) ENDED; break; }
+            LATE_POINT;
             while (g_draining) Sleep(1);    /* a connection has ended, and what it had begun comes first */
             EnterCriticalSection(&g_q);
             while (!g_free) SleepConditionVariableCS(&g_free_cv, &g_q, INFINITE);
@@ -1016,7 +1061,7 @@ static void serve(conn *k)
             c->came = GetTickCount64();
             c->at = ticks();
             c->status = 0;
-            c->session = k->generation;
+            c->session = session;
             c->active = 1;
             for (i = 0; by_itt[i]; i++) {}
             by_itt[i] = c;
@@ -1075,9 +1120,10 @@ static void serve(conn *k)
             } else if ((q[1] & 0x7F) != 1) {
                 /* Commands sent before this may still be on their way on other
                  * connections, and must not be carried out afterwards. Those of
-                 * a lost connection never come: not for long. */
+                 * a lost connection never come: not for long, unless there
+                 * is something left to read. */
                 ULONGLONG begun = GetTickCount64();
-                while ((int32_t)(be32(q + 24) - g_exp_cmd) > 0 && GetTickCount64() - begun < 500) Sleep(1);
+                while ((int32_t)(be32(q + 24) - g_exp_cmd) > 0 && GetTickCount64() - begun < (all_read(k) ? 500 : 4000)) Sleep(1);
                 cancel_session(k);
             }
             else {
@@ -1091,10 +1137,10 @@ static void serve(conn *k)
             int why = q[1] & 0x7F, cid = q[20] << 8 | q[21];
             if (mode == 1 && why && cid != k->cid) {        /* of another connection, which is lost */
                 InterlockedIncrement(&g_shared->recovered);
-                end_others(k, cid);
+                if (!end_others(k, cid)) ENDED;
                 goto answer;
             }
-            if (mode == 1 && !why) end_others(k, -1);
+            if (mode == 1 && !why && !end_others(k, -1)) ENDED;
         }
 answer:
             EnterCriticalSection(&k->send);
@@ -1121,6 +1167,7 @@ static DWORD WINAPI connection(void *arg)
         k->stat_sn = 1;
         k->peer_seg = 8192;
         k->purge = 0;
+        k->idle = 0;
         serve(k);
         shutdown(k->s, SD_BOTH);            /* frees those that are still sending */
         cancel(k);
@@ -1190,24 +1237,51 @@ static uint64_t g_dump_bytes;           /* size of the last one */
 static uint64_t dump_needs(uint64_t ram, int quiet)
 {
     uint64_t n = g_dump_bytes ? g_dump_bytes : ram / 12;
-    /* Less of a margin while nothing is swapped: after a large program has
-     * ended, most RAM can be taken by what it left here, and waiting for more
-     * free RAM would then be in vain. */
-    return n + (quiet ? 256 << 20 : max(n / 2, 512 << 20));
+    /* Less while nothing is swapped: after a large program has ended, most RAM
+     * can be taken by what it left here, and waiting for more free RAM would
+     * then be in vain. The engine lends its stash for that. */
+    return n + (quiet ? 128 << 20 : max(n / 2, 512 << 20));
 }
 
+/* Windows gives up a dump if less than about 512 MB would stay free, however
+ * quiet the PC is. This decides by itself if the stash was lent. */
+#define LENT_MARGIN (256 << 20)
+static int borrow(void)
+{
+    MEMORYSTATUSEX m = { sizeof m };
+    int i;
+    GlobalMemoryStatusEx(&m);
+    if (m.ullAvailPhys >= dump_needs(m.ullTotalPhys, 0)) return 0;
+    InterlockedExchange(&g_shared->lent, 0);
+    g_shared->lend_until = GetTickCount64() + 20000;    /* ends by itself, should this process end */
+    for (i = 0; i < 100 && !g_shared->lent; i++) Sleep(10);
+    GlobalMemoryStatusEx(&m);
+    return m.ullAvailPhys >= (g_dump_bytes ? g_dump_bytes : m.ullTotalPhys / 12) + LENT_MARGIN;
+}
+
+/* Returns 1 if done, 0 on error, -1 if Windows was short of memory for it. */
 static int release_freed(HANDLE vol, uint64_t start, BYTE *buf, const wchar_t *file, int say_it)
 {
     static xram_run run[XRAM_MAX_RUNS];
+    static int refused;                 /* in a row */
     kd_result r = { 0 };
     unsigned runs, i;
     uint64_t k;
+    int ok, forced;
     if (!ask_engine(OP_BEGIN)) return 0;        /* before anything is looked at */
     runs = pagefile_runs(vol, start, buf, run, XRAM_MAX_RUNS);
-    if (!runs || !kd_read_maps(file, g_pagefile, &r)) {
+    forced = borrow();
+    ok = runs && kd_read_maps(file, g_pagefile, forced, &r);
+    g_shared->lend_until = 0;
+    if (!ok && r.short_of_memory) {
+        if (say_it && !refused++) { stamp(); say(L"Freed pages are not released yet: too little free RAM for a snapshot."); }
+        return -1;
+    }
+    if (!ok) {
         if (say_it) { stamp(); say(L"Freed pages were not released: %hs.", runs ? r.error : "pagefile not found on the volume"); }
         return 0;
     }
+    refused = 0;
     memset(g_shared->free_map, 0, (size_t)(g.pages / 8 + 4));
     for (i = 0; i < runs; i++)
         for (k = 0; k < run[i].count && run[i].file_page + k < r.size; k++) {
@@ -1229,7 +1303,7 @@ static void answer_check(HANDLE vol, uint64_t start, BYTE *buf, const wchar_t *f
     uint64_t k;
     int used = 0;
     if (g_shared->check != CHECK_ASKED) return;
-    if (!runs || !kd_read_maps(file, g_pagefile, &r)) { SetEvent(g_check); Sleep(200); return; }  /* again, until the engine gives up */
+    if (!runs || !kd_read_maps(file, g_pagefile, 0, &r)) { SetEvent(g_check); Sleep(200); return; }  /* again, until the engine gives up */
     for (i = 0; i < runs; i++)
         for (k = 0; k < XFER / XR_PAGE; k++) {
             uint64_t d = g_shared->check_lba + k, p = run[i].file_page + (d - run[i].disk_page);
@@ -1384,7 +1458,7 @@ static DWORD WINAPI reclaimer(void *arg)
     int disk = find_disk(), fails = 0, gone = 0;
     ULONGLONG rest = 0, pause = 0;
     int64_t moved = 0;
-    int quiet;
+    int quiet, ok;
     ULONGLONG begun = GetTickCount64();
     DWORD often = setting(L"TestDumpMs"), anyway = setting(L"TestDumpAnyway");  /* for tests only */
     (void)arg;
@@ -1420,7 +1494,9 @@ static DWORD WINAPI reclaimer(void *arg)
         back = (kept - used) * ((s.mem_bytes - s.reserve_bytes) / kept);    /* roughly what would be freed */
         if (!g_set[S_RELEASE] || back < m.ullTotalPhys / (4 << g_set[S_RELEASE]) || m.ullAvailPhys < dump_needs(m.ullTotalPhys, quiet)) continue;
         if (GetTickCount64() < rest) continue;
-        if (release_freed(v, start, buf, file, 1)) {
+        ok = release_freed(v, start, buf, file, 1);
+        if (ok < 0) wait = 3000;        /* that passes */
+        else if (ok) {
             /* "back" can be far too high, for example while Windows writes a
              * lot. A snapshot costs a second or so: rest if it brought little. */
             fails = 0;

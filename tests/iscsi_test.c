@@ -22,7 +22,8 @@ static BOOL fake_map(void *a, ULONG_PTR n, ULONG_PTR *f) { return f ? VirtualAll
 #define AllocateUserPhysicalPages fake_get
 #define FreeUserPhysicalPages fake_put
 #define MapUserPhysicalPages fake_map
-#define PORT 33260
+static unsigned short t_port = 33260;    /* or XRAM_TEST_PORT, to run several at once */
+#define PORT t_port
 #define STASH 16
 static volatile LONG t_ended[4096];     /* why xramd ended connections: by line */
 #define SetThreadDescription(t, s) ((void)(s), InterlockedIncrement(&t_ended[__LINE__ * 0 + g_shared->closed]))
@@ -39,7 +40,10 @@ static int WSAAPI late_recv(SOCKET s, char *p, int n, int f)
     if (t_delay && c % t_delay == 1) Sleep(1 + c % 19);
     return r;
 }
+/* And a thread that is held up just after a command has counted as arrived. */
+#define LATE_POINT do { static volatile LONG late; if (t_delay && InterlockedIncrement(&late) % 61 == 0) Sleep(60); } while (0)
 #define recv late_recv
+#include <dbghelp.h>
 #pragma warning(disable: 4505)      /* what only the real program uses */
 #include "../compat/xramd.c"
 #undef main
@@ -81,7 +85,7 @@ static task T[TASKS];
 static CRITICAL_SECTION t_lock;         /* tasks and command numbers */
 static SRWLOCK t_quiet = SRWLOCK_INIT;  /* exclusive: no new requests, as Windows does around a reset */
 static uint32_t t_next, t_exp, t_max, t_tsih, t_serial;
-static volatile LONG t_stop, t_end, n_ops, n_cut, n_timeout, n_reset, n_retry, n_again, n_nomem, n_twice, n_session, n_slowest, n_pings;
+static volatile LONG t_stop, t_end, n_ops, n_cut, n_timeout, n_reset, n_retry, n_again, n_nomem, n_twice, n_session, n_slowest, n_pings, n_unsure;
 
 static int later(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
 static int put(SOCKET s, const void *p, uint32_t n) { const char *c = p; while (n) { int r = send(s, c, n, 0); if (r <= 0) return 0; c += r; n -= r; } return 1; }
@@ -243,12 +247,23 @@ static void wake_all(LONG from)
  * change anything after the answer. */
 static void reset(int link_no)
 {
-    uint8_t h[48] = { 0x02, 0x85 };
-    int ok;
+    int ok, asked = 0;
     AcquireSRWLockExclusive(&t_quiet);
-    put32(h + 20, 0xFFFFFFFF);
     InterlockedIncrement(&n_reset);
-    ok = L[link_no].up && control(&L[link_no], h, 20000);
+    /* If the connection is lost before the answer, it may have been done: then
+     * requests on the others get no answer any more. So it is asked for again. */
+    for (;;) {
+        uint8_t h[48] = { 0x02, 0x85 };
+        put32(h + 20, 0xFFFFFFFF);
+        ok = 0;
+        if (L[link_no].up) {
+            if (asked++) InterlockedIncrement(&n_unsure);
+            ok = control(&L[link_no], h, 20000);
+        }
+        if (ok || !asked) break;
+        link_no = (link_no + 1) % LINKS;
+        Sleep(1);
+    }
     if (ok) {
         EnterCriticalSection(&t_lock);
         { int i; for (i = 0; i < TASKS; i++) if (T[i].state == SENT) { T[i].state = ABORTED; SetEvent(T[i].ev); } }
@@ -265,7 +280,7 @@ static void new_session(void)
     t_hold = 1;
     InterlockedIncrement(&n_session);
     for (i = 0; i < LINKS; i++) { EnterCriticalSection(&L[i].send); if (L[i].s != INVALID_SOCKET) shutdown(L[i].s, SD_BOTH); LeaveCriticalSection(&L[i].send); }
-    for (i = 0; i < LINKS; i++) while (L[i].up) Sleep(1);
+    for (i = 0; i < LINKS; i++) while (L[i].up) { shutdown(L[i].s, SD_BOTH); Sleep(1); }    /* it may just have connected again */
     Sleep(30);                          /* a login that was under way ends */
     for (i = 0; i < LINKS; i++) while (L[i].up) { shutdown(L[i].s, SD_BOTH); Sleep(1); }
     EnterCriticalSection(&t_lock);
@@ -333,6 +348,7 @@ static void request(task *t, const uint8_t *cdb, uint32_t len, int write)
         for (i = rnd(&t->seed) % LINKS; !L[i].up; i = (i + 1) % LINKS) { ReleaseSRWLockShared(&t_quiet); Sleep(1); AcquireSRWLockShared(&t_quiet); }
         l = &L[i];
         EnterCriticalSection(&t_lock);
+        if (same && later(t_exp, t->sn)) same = 0;  /* a new session has begun since */
         if (!same) {
             if (later(t_next, t_max)) {             /* the window is closed */
                 LeaveCriticalSection(&t_lock);
@@ -444,6 +460,20 @@ static void move(task *t, uint32_t first, uint32_t n, int write)
     if (!write) check(t, first, n);
 }
 
+/* The whole test stands still: say so, and keep where every thread is. */
+static DWORD WINAPI watchdog(void *arg)
+{
+    HANDLE f;
+    Sleep((DWORD)(ULONG_PTR)arg);
+    puts("the test does not end");
+    dump();
+    f = CreateFileW(L"iscsi_test.dmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f, MiniDumpWithDataSegs, NULL, NULL, NULL);
+    CloseHandle(f);
+    bad("stuck", n_ops, g_inflight);
+    return 0;
+}
+
 static uint32_t t_range = PER;          /* pages in use per task */
 static DWORD WINAPI task_main(void *arg)
 {
@@ -477,6 +507,7 @@ int main(int argc, char **argv)
     ULONGLONG begun, last_session;
     xr_stats st;
     uint8_t *buf;
+    if (getenv("XRAM_TEST_PORT")) t_port = (unsigned short)atoi(getenv("XRAM_TEST_PORT"));
     read_settings();
     g.pages = PAGES;
     g_shared = (shared *)calloc(1, sizeof *g_shared + PAGES / 8);
@@ -515,6 +546,7 @@ int main(int argc, char **argv)
         th[i] = CreateThread(NULL, 0, task_main, &T[i], 0, NULL);
     }
     t_delay = !every ? 0 : argc > 4 ? 11 : 97;
+    CloseHandle(CreateThread(NULL, 0, watchdog, (void *)(ULONG_PTR)(seconds * 1000 + 90000), 0, NULL));
     begun = last_session = GetTickCount64();
     while (GetTickCount64() - begun < (ULONGLONG)seconds * 1000) {
         uint32_t r = rnd(&s);
@@ -541,8 +573,8 @@ int main(int argc, char **argv)
         for (i = 0; i < SLOTS; i++) if (g_slots[i].active) printf("    left: tag %08X, command %u, %u of %u bytes, asked up to %u, belongs to %ld, connection at %ld, came %llu ms ago\n", g_slots[i].itt, be32(g_slots[i].bhs + 24), g_slots[i].got, g_slots[i].edtl, g_slots[i].asked, g_slots[i].session, g_slots[i].conn->generation, GetTickCount64() - g_slots[i].came);
         bad("requests left over", n, g_inflight); } }
     if (st.err_corrupt) bad("damaged pages", st.err_corrupt, 0);
-    printf("seed %u: %ld requests, %ld cuts, %ld new sessions, %ld resets, %ld retries (%ld with the same number), %ld sent twice, %ld failed for memory, %ld pings, slowest %ld ms, no answer %ld\n",
-           seed, n_ops, n_cut, n_session, n_reset, n_retry, n_again, n_twice, n_nomem, n_pings, n_slowest, n_timeout);
+    printf("seed %u: %ld requests, %ld cuts, %ld new sessions, %ld resets (%ld asked for again), %ld retries (%ld with the same number), %ld sent twice, %ld failed for memory, %ld pings, slowest %ld ms, no answer %ld\n",
+           seed, n_ops, n_cut, n_session, n_reset, n_unsure, n_retry, n_again, n_twice, n_nomem, n_pings, n_slowest, n_timeout);
     for (i = 0; i < 4096; i++) if (t_ended[i]) printf("  %ld connections ended at line %d of xramd.c\n", t_ended[i], i);
     printf("  last login refused at line %ld, last error %ld\n", g_shared->refused, g_shared->net_error);
     puts(n_timeout ? "FAIL: requests without an answer" : "PASS");

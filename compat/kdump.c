@@ -128,7 +128,7 @@ static const char *read_maps(const dump *d, const wchar_t *tail, kd_result *r)
     return r->map_free == r->free_count ? NULL : "the map disagrees with Windows' count";
 }
 
-int kd_read_maps(const wchar_t *file, const wchar_t *tail, kd_result *r)
+int kd_read_maps(const wchar_t *file, const wchar_t *tail, int forced, kd_result *r)
 {
     static char err[96];
     debug_control_t control = (debug_control_t)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSystemDebugControl");
@@ -148,13 +148,14 @@ int kd_read_maps(const wchar_t *file, const wchar_t *tail, kd_result *r)
     LocalFree(sa.lpSecurityDescriptor);
     if (d.f == INVALID_HANDLE_VALUE || !control) return 0;
     c.file = d.f;
-    c.flags = 8;
+    c.flags = forced ? 0 : 8;           /* 8: give up when memory is short */
     QueryPerformanceFrequency(&fr);
     QueryPerformanceCounter(&a);
     st = control(37 /* SysDbgGetLiveKernelDump */, &c, sizeof c, NULL, 0, &n);
     QueryPerformanceCounter(&b);
     r->dump_ms = (b.QuadPart - a.QuadPart) * 1000.0 / fr.QuadPart;
     if (st < 0) {
+        r->short_of_memory = st == (LONG)0xC0000240;    /* STATUS_REQUEST_ABORTED */
         sprintf(err, "Windows did not write the dump (0x%08lX)", (unsigned long)st);
         r->error = err;
     } else if (!open_dump(&d)) {
