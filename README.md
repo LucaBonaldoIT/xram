@@ -108,8 +108,25 @@ Windows' own iSCSI driver, over a connection inside the PC (127.0.0.1).
 xramd install --experimental
 ```
 
-Then restart Windows. `xramd status` shows its state, and `xramd uninstall` removes
-it after another restart. Use either this or the driver, not both.
+Then restart Windows. `xramd status` shows a live view of memory, and `xramd uninstall`
+removes it after another restart. Use either this or the driver, not both.
+
+`xramd settings` lists the settings, and `xramd set <name> <value>` changes one:
+
+| Setting | Values | Default | |
+|---|---|---|---|
+| `size` | 1% to 400%, or as `8192MB` | 100% | size of the compressed disk |
+| `level` | 1 to 9 | 1 | zstd level: higher takes less memory, but more time |
+| `dictionary` | off, on | on | learn from memory in use, to compress better |
+| `release` | off, relaxed, normal, eager | normal | how soon memory of closed programs is given back |
+| `when-full` | off, late, early | early | when to close the largest program; with `off`, Windows can crash |
+| `swappiness` | off, normal, high, max | off | move memory out early; `max` makes programs very slow |
+| `message` | off, on | on | say so when a program was closed |
+| `protect` | as `"winword.exe;excel.exe"`, none | none | programs never to close |
+| `only` | off, on | off | use only xram: no other pagefile, no compression by Windows |
+| `profile` | gentle, balanced, aggressive | | sets several of these |
+
+They hold after a restart of Windows, `swappiness` at once. Uninstalling undoes `only`.
 
 **This version is an experiment, and can crash Windows.** When Windows runs almost
 completely out of free memory, an allocation in its own network code can fail. It

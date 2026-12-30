@@ -1983,9 +1983,9 @@ int main(int argc, char **argv)
     }
     if (argc >= 2 && !strcmp(argv[1], "install")) {
         if (strcmp(argv[argc - 1], "--experimental")) {
-            printf("xramd is an experiment. It has crashed Windows in stress tests, which loses\n"
-                   "unsaved work, and it has never been tried on a physical PC. Do not use it on a\n"
-                   "PC you need. To install it anyway, add --experimental at the end.\n");
+            printf("xramd is an experiment. It can crash Windows, which loses unsaved work, and it\n"
+                   "has hardly been tried on physical PCs. Do not use it on a PC you need.\n"
+                   "To install it anyway, add --experimental at the end.\n");
             return 2;
         }
         argc--;
